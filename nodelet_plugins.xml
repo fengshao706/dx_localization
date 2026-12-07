@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<library path="libdx_localization">
+  <class name="dx_localization/Localization"
+         type="dx_localization::Localization"
+         base_class_type="nodelet::Nodelet">
+    <description>DX localization nodelet</description>
+  </class>
+</library>

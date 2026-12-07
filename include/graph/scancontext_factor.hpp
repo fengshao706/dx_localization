@@ -1,0 +1,13 @@
+//
+// Created by root on 2026/11/27.
+//
+
+#ifndef DX_LOCALIZATION_SCANCONTEXT_FACTOR_HPP
+#define DX_LOCALIZATION_SCANCONTEXT_FACTOR_HPP
+
+namespace dx_localization
+{
+
+}
+
+#endif //DX_LOCALIZATION_SCANCONTEXT_FACTOR_HPP

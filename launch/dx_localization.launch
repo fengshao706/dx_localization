@@ -1,0 +1,10 @@
+<?xml version="1.0"?>
+<launch>
+  <arg name="nodelet_manager" default="localization_nodelet"/>
+
+  <param name="config_file" value="$(find dx_localization)/config/config.json"/>
+
+  <node pkg="nodelet" type="nodelet" name="$(arg nodelet_manager)" args="manager" output="screen"/>
+  <node pkg="nodelet" type="nodelet" name="dx_localization"
+        args="load dx_localization/Localization $(arg nodelet_manager)" output="screen"/>
+</launch>

@@ -1,0 +1,73 @@
+{
+  "ros": {
+    "odometry_topic": "/fastlio/odometry",
+    "cloud_registered_topic": "/cloud_registered",
+    "cloud_registered_body_topic": "/cloud_registered_body",
+    "uwb_position_topic": "/new_behavior_tree_across_hole/uwb_position",
+    "globalmap_frame": "map",
+    "odom_frame": "odom",
+    "base_frame": "base_link",
+    "cloud_frame": "body"
+  },
+  "map": {
+    "enable": true,
+    "globalmap_origin": "/home/wjr/rm/jelly_ws/src/rm_sentry/localization/dx_localization/map/globalmap_origin.pcd",
+    "globalmap_filtered": "/home/wjr/rm/jelly_ws/src/rm_sentry/localization/dx_localization/map/globalmap_filtered.pcd"
+  },
+  "scan_context": {
+    "enable": true,
+    "db_path": "/home/wjr/rm/jelly_ws/src/rm_sentry/localization/dx_localization/local_map/scancontext_db.bin",
+    "search_radius": 2.0,
+    "top_k": 5,
+    "dist_threshold": 0.5,
+    "yaw_sign": -1,
+    "prior_max_age": 0.5
+  },
+  "frontend": {
+    "history_frame_num": 10,
+    "tracking_frame": 5,
+    "odom_history_num": 200,
+    "sync_tolerance": 0.05
+  },
+  "gicp": {
+    "enable": true,
+    "frame_num": 5,
+    "downsampling_resolution": 0.2,
+    "max_correspondence_distance": 1.0,
+    "max_iterations": 20,
+    "num_threads": 8,
+    "rotation_eps": 0.0017,
+    "translation_eps": 0.001,
+    "verbose": false,
+    "num_neighbors": 20,
+    "min_inlier_ratio": 0.5,
+    "tf_timeout": 0.1,
+    "min_eigenvalue": 1e-6,
+    "max_condition": 1e8,
+    "rmse_tolerance": 0.001,
+    "eigenvalue_tolerance": 0.05,
+    "condition_tolerance": 0.1
+  },
+  "cropbox": {
+    "enable": true,
+    "negative": true,
+    "min_x": -0.6,
+    "max_x": 0.6,
+    "min_y": -0.6,
+    "max_y": 0.6,
+    "min_z": -0.3,
+    "max_z": 1.8
+  },
+  "key_frame": {
+    "min_adjacent_frame_time_interval": 0.5,
+    "max_adjacent_frame_time_interval": 3.0,
+    "distance_threshold": 1.0,
+    "rotation_threshold": 0.3
+  },
+  "common": {
+    "queue_size": 10,
+    "buffer_capacity": 10,
+    "enable_debug": false,
+    "origin": [0.0, 0.0, 0.0]
+  }
+}
