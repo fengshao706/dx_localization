@@ -28,6 +28,7 @@ namespace dx_localization
     LocalizationSnapshot stepInitialize()
     {
       loadPrioriMap();
+      loadLocalMap();
       return localization_snapshot_;
     }
 

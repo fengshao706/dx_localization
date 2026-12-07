@@ -6,11 +6,17 @@
 #define DX_LOCALIZATION_GRAPH_MANAGER_HPP
 
 #include <cstdint>
+#include <exception>
+#include <mutex>
+#include <optional>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 #include <gtsam/nonlinear/NonlinearFactorGraph.h>
 #include <gtsam/nonlinear/PriorFactor.h>
 #include <gtsam/nonlinear/Values.h>
+#include <gtsam/nonlinear/LevenbergMarquardtOptimizer.h>
 #include <gtsam/inference/Symbol.h>
 #include <gtsam/linear/NoiseModel.h>
 #include <gtsam/slam/BetweenFactor.h>
@@ -24,8 +30,19 @@ namespace dx_localization
   public:
     GraphManager() = default;
 
+    /**@brief 重置因子图
+     * **/
+    void reset()
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      graph_.resize(0);
+      values_.clear();
+      key_stamps_.clear();
+    }
+
     void addPriorFactor(const int index, const Eigen::Matrix4d& pose, const Eigen::Matrix<double, 6, 6> covariance, const double timestamp)
     {
+      std::lock_guard<std::mutex> lock(mutex_);
       const gtsam::Key key = gtsam::Symbol('x', static_cast<uint64_t>(index));
       if (values_.exists(key))
       {
@@ -43,6 +60,7 @@ namespace dx_localization
     void addOdometryFactor(const int from_index, const int to_index, const Eigen::Matrix4d& relative_pose,
                            const Eigen::Matrix<double, 6, 6> covariance, const double timestamp)
     {
+      std::lock_guard<std::mutex> lock(mutex_);
       const gtsam::Key from_key = gtsam::Symbol('x', static_cast<uint64_t>(from_index));
       const gtsam::Key to_key = gtsam::Symbol('x', static_cast<uint64_t>(to_index));
       if (from_key == to_key)
@@ -65,6 +83,7 @@ namespace dx_localization
     void addRegisFactor(const int index, const Eigen::Matrix4d& measurement,
                         const Eigen::MatrixXd& sqrt_information, const double timestamp)
     {
+      std::lock_guard<std::mutex> lock(mutex_);
       const gtsam::Key key = gtsam::Symbol('x', static_cast<uint64_t>(index));
       const gtsam::Pose3 pose(measurement);
 
@@ -75,6 +94,68 @@ namespace dx_localization
         values_.insert(key, pose);
         key_stamps_[key] = timestamp;
       }
+    }
+
+    /**@brief 执行非线性最小二乘优化
+     ***/
+    bool optimize()
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (graph_.empty() || values_.size() == 0)
+      {
+        return false;
+      }
+      try
+      {
+        gtsam::LevenbergMarquardtOptimizer optimizer(graph_, values_);
+        values_ = optimizer.optimize();
+        return true;
+      }
+      catch (const std::exception&)
+      {
+        return false;
+      }
+    }
+
+    /**@brief 根据index获取对应的优化后的位姿
+     *@param index 因子图位姿下标
+     * **/
+    std::optional<Eigen::Matrix4d> getOptimizedPose(const int index) const
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      const gtsam::Key key = gtsam::Symbol('x', static_cast<uint64_t>(index));
+      if (!values_.exists(key))
+      {
+        return std::nullopt;
+      }
+      return values_.at<gtsam::Pose3>(key).matrix();
+    }
+
+    /**@brief 获取一系列优化后的位姿
+     *@param indices 因子图位姿下标数组
+     * **/
+    std::vector<std::pair<int, Eigen::Matrix4d>> getOptimizedPoses(const std::vector<int>& indices) const
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      std::vector<std::pair<int, Eigen::Matrix4d>> result;
+      result.reserve(indices.size());
+      for (const int index : indices)
+      {
+        const gtsam::Key key = gtsam::Symbol('x', static_cast<uint64_t>(index));
+        if (values_.exists(key))
+        {
+          result.emplace_back(index, values_.at<gtsam::Pose3>(key).matrix());
+        }
+      }
+      return result;
+    }
+
+    /**@brief 获取因子图因子总数
+     * **/
+    std::size_t getFactorCount() const
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      return graph_.size();
     }
 
   private:
@@ -92,9 +173,10 @@ namespace dx_localization
       return converted;
     }
 
-    inline static gtsam::NonlinearFactorGraph graph_;
-    inline static gtsam::Values values_;
-    inline static std::unordered_map<gtsam::Key, double> key_stamps_;
+    gtsam::NonlinearFactorGraph graph_;
+    gtsam::Values values_;
+    std::unordered_map<gtsam::Key, double> key_stamps_;
+    mutable std::mutex mutex_;
   };
 }
 

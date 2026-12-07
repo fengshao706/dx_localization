@@ -17,7 +17,7 @@
 #include <Eigen/Geometry>
 #include <Scancontext/nanoflann.hpp>
 #include "common/types.hpp"
-#include "config_server.hpp"
+#include "common/config_server.hpp"
 #include "common/tools.hpp"
 #include "common/cloud_handle.hpp"
 
@@ -101,21 +101,33 @@ namespace dx_localization
       return max_adjacent_frame_time_interval_ > 0.0 && dt >= max_adjacent_frame_time_interval_;
     }
 
-    /**@brief 插入一个关键帧并返回其分配索引
+    /**@brief 插入关键帧
+     *@return 新关键帧索引；-1 参数非法；-2 尚无锚点
      * **/
     int insert(const FrontendFrame& frame)
     {
       std::lock_guard<std::mutex> lock(mutex_);
-      Keyframe keyframe;
-      keyframe.index = next_index_++;
-      keyframe.epoch = frame.epoch;
-      keyframe.timestamp = frame.timestamp.toSec();
-      keyframe.odom_pose = poseToMatrix(frame.odometry.pose.pose);
-      keyframe.optimized_pose = keyframe.odom_pose;
-      keyframes_.push_back(keyframe);
-      first_index_ = keyframes_.front().index;
-      changedLocked();
-      return keyframe.index;
+      if (keyframes_.empty())
+      {
+        return -2;
+      }
+      const Keyframe& prev = keyframes_.back();
+      const Eigen::Matrix4d odom = poseToMatrix(frame.odometry.pose.pose);
+      if (!odom.allFinite())
+      {
+        return -1;
+      }
+      const Eigen::Matrix4d initial_map_pose = prev.optimized_pose * (prev.odom_pose.inverse() * odom); //map2body_prev * (body_prev2camera_init * camera_init2body_now)
+      return insertLocked(frame, initial_map_pose);
+    }
+
+    /**@brief 插入关键帧并显式指定地图系初值（锚点/重定位）
+     *@return 新关键帧索引；-1 参数非法
+     * **/
+    int insert(const FrontendFrame& frame, const Eigen::Matrix4d& initial_map_pose)
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      return insertLocked(frame, initial_map_pose);
     }
 
     /**@brief 查询距离给定位置最近的若干关键帧
@@ -275,6 +287,43 @@ namespace dx_localization
       matrix.block<3, 3>(0, 0) = rotation.toRotationMatrix();
       matrix.block<3, 1>(0, 3) = Eigen::Vector3d(pose.position.x, pose.position.y, pose.position.z);
       return matrix;
+    }
+
+    /**@brief 在调用方已持锁的情况下，将一帧前端帧和一个地图系初值经过校验后加入到keyframes_中
+     *@param frame 前端帧
+     *@param initial_map_pose 地图系初值
+     * **/
+    int insertLocked(const FrontendFrame& frame, const Eigen::Matrix4d& initial_map_pose)
+    {
+      if (!initial_map_pose.allFinite() || !std::isfinite(frame.timestamp.toSec()))
+      {
+        return -1;
+      }
+      if (!keyframes_.empty())
+      {
+        const Keyframe& last = keyframes_.back();
+        if (last.epoch != frame.epoch || frame.timestamp.toSec() <= last.timestamp)
+        {
+          return -1;
+        }
+      }
+      const Eigen::Matrix4d odom = poseToMatrix(frame.odometry.pose.pose);
+      if (!odom.allFinite())
+      {
+        return -1;
+      }
+
+      Keyframe keyframe;
+      keyframe.index = next_index_++;
+      keyframe.epoch = frame.epoch;
+      keyframe.timestamp = frame.timestamp.toSec();
+      keyframe.odom_pose = odom;
+      keyframe.optimized_pose = initial_map_pose;
+      keyframe.cloud = CloudHandle(frame.cloud_ptr);
+      keyframes_.push_back(keyframe);
+      first_index_ = keyframes_.front().index;
+      changedLocked();
+      return keyframe.index;
     }
 
     void changedLocked() {

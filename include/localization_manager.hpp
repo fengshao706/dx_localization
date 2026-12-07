@@ -8,6 +8,7 @@
 #include <nav_msgs/Odometry.h>
 #include <pcl/point_cloud.h>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <deque>
@@ -20,6 +21,13 @@
 #include <pcl/point_types.h>
 #include <pcl_conversions/pcl_conversions.h>
 #include <sensor_msgs/PointCloud2.h>
+#include <tf2_ros/buffer.h>
+#include "common/config_server.hpp"
+#include "common/state_machine.hpp"
+#include "common/types.hpp"
+#include "key_frame_map.hpp"
+#include "graph/regis_factor.hpp"
+#include "graph/graph_manager.hpp"
 
 namespace dx_localization
 {
@@ -178,20 +186,23 @@ namespace dx_localization
       return epoch_;
     }
 
-    TrackingSourceSnapshot capture(const int runtime_key_frame_index, const FrontendFrame& reference) {
+    /**@brief 从缓存的前端帧里捕获最新的一系列帧打包成快照返回
+     * **/
+    std::optional<TrackingSourceSnapshot> captureLatest(const int runtime_key_frame_index)
+    {
       std::lock_guard<std::mutex> lock(mutex_);
-      const std::size_t frame_limit = static_cast<std::size_t>(std::max(1, config_server_.get<int>("frontend/tracking_frame",5)));
-
-      std::vector<FrontendFrame> tracking_frames;
-
+      if (frontend_frames_.empty())
+      {
+        return std::nullopt;
+      }
+      const std::size_t frame_limit = static_cast<std::size_t>(std::max(1, config_server_.get<int>("frontend/tracking_frame", 5)));
       const std::size_t count = std::min(frame_limit, frontend_frames_.size());
-      tracking_frames.assign(frontend_frames_.end() - static_cast<std::ptrdiff_t>(count),
-                             frontend_frames_.end());
 
       TrackingSourceSnapshot snapshot;
       snapshot.runtime_key_frame_index = runtime_key_frame_index;
-      snapshot.reference = reference;
-      snapshot.source_frames = std::move(tracking_frames);
+      snapshot.reference = frontend_frames_.back();
+      snapshot.source_frames.assign(frontend_frames_.end() - static_cast<std::ptrdiff_t>(count),
+                                    frontend_frames_.end());
       return snapshot;
     }
 
@@ -289,19 +300,87 @@ namespace dx_localization
   class LocalizationManager
   {
   public:
-    LocalizationManager(ros::NodeHandle& nh, ConfigServer& config_server)
-      : frames_(nh, config_server)
+    LocalizationManager(ros::NodeHandle& nh, ConfigServer& config_server,
+                        std::vector<PriorMapFrame>& prior_map_frames,
+                        const tf2_ros::Buffer& tf_buffer)
+      : frames_(nh, config_server),
+        key_frame_map_(config_server),
+        regis_factor_(prior_map_frames, config_server),
+        config_server_(config_server),
+        prior_map_frames_(prior_map_frames),
+        tf_buffer_(tf_buffer)
     {
       const std::string odometry_topic = config_server.get<std::string>("ros/odometry_topic", "/fastlio/odometry");
       const std::string cloud_topic = config_server.get<std::string>("ros/cloud_registered_body_topic", "/cloud_registered_body");
       const int queue_size = config_server.get<int>("common/queue_size", 10);
       sync_tolerance_ = config_server.get<double>("frontend/sync_tolerance", 0.05);
 
+      regis_factor_.initialize();
+
       odometry_sub_ = nh.subscribe(odometry_topic, queue_size, &LocalizationManager::onOdometry, this);
       cloud_sub_ = nh.subscribe(cloud_topic, queue_size, &LocalizationManager::onCloudBody, this);
     }
 
+    /**@brief 检查定位状态机状态，在需要时启动重定位流程
+     * **/
+    bool relocalizeIfNeeded(const LocalizationSnapshot& snapshot, const std::vector<int>& candidate_indices)
+    {
+      switch (snapshot.current_state)
+      {
+        case LocalizationStatus::Initializing:
+        case LocalizationStatus::Suspect:
+        case LocalizationStatus::Lost:
+          return tryRelocalize(candidate_indices);
+        default:
+          return false;
+      }
+    }
+
+    bool tryRelocalize(const std::vector<int>& candidate_indices)
+    {
+      if (relocalizing_.exchange(true))
+      {
+        return false;
+      }
+
+      bool committed = false;
+      const auto snapshot = frames_.captureLatest(0);
+      if (snapshot && !snapshot->source_frames.empty())
+      {
+        Eigen::Matrix4d anchor_pose;
+        Eigen::Matrix<double, 6, 6> anchor_covariance;
+        int matched_prior_index = -1;
+        if (regis_factor_.regisPrior(snapshot->source_frames, candidate_indices, tf_buffer_,
+                                     anchor_pose, anchor_covariance, matched_prior_index))
+        {
+          std::lock_guard<std::mutex> lock(backend_mutex_);
+          if (frames_.currentEpoch() == snapshot->reference.epoch)
+          {
+            graph_manager_.reset();
+            key_frame_map_.clear();
+            frames_.reset(snapshot->reference.timestamp);
+
+            FrontendFrame anchor_frame = snapshot->reference;
+            anchor_frame.epoch = frames_.currentEpoch();
+            const int anchor_key = key_frame_map_.insert(anchor_frame, anchor_pose);
+            if (anchor_key >= 0)
+            {
+              graph_manager_.addPriorFactor(anchor_key, anchor_pose, anchor_covariance,
+                                            anchor_frame.timestamp.toSec());
+              committed = true;
+            }
+          }
+        }
+      }
+
+      relocalizing_ = false;
+      return committed;
+    }
+
     FrontendFramesManager frames_;
+    KeyFrameMap key_frame_map_;
+    RegisFactor regis_factor_;
+    GraphManager graph_manager_;
 
   private:
     void onOdometry(const nav_msgs::OdometryConstPtr& msg)
@@ -316,9 +395,14 @@ namespace dx_localization
       frames_.submitCloud(msg->header.stamp, cloud, sync_tolerance_);
     }
 
+    ConfigServer& config_server_;
+    std::vector<PriorMapFrame>& prior_map_frames_;
+    const tf2_ros::Buffer& tf_buffer_;
     ros::Subscriber odometry_sub_;
     ros::Subscriber cloud_sub_;
     double sync_tolerance_ = 0.05;
+    std::mutex backend_mutex_;
+    std::atomic<bool> relocalizing_{false};
   };
 }
 
