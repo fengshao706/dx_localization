@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <exception>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <unordered_map>
@@ -30,6 +31,14 @@ namespace dx_localization
   public:
     GraphManager() = default;
 
+    /**@brief 注册因子图变更回调，每次成功新增因子后触发
+     * **/
+    void setChangeCallback(std::function<void()> callback)
+    {
+      std::lock_guard<std::mutex> lock(callback_mutex_);
+      change_callback_ = std::move(callback);
+    }
+
     /**@brief 重置因子图
      * **/
     void reset()
@@ -40,60 +49,75 @@ namespace dx_localization
       key_stamps_.clear();
     }
 
-    void addPriorFactor(const int index, const Eigen::Matrix4d& pose, const Eigen::Matrix<double, 6, 6> covariance, const double timestamp)
+    /**@brief 添加先验锚点因子
+     * **/
+    bool addPriorFactor(const int index, const Eigen::Matrix4d& pose, const Eigen::Matrix<double, 6, 6> covariance, const double timestamp)
     {
-      std::lock_guard<std::mutex> lock(mutex_);
-      const gtsam::Key key = gtsam::Symbol('x', static_cast<uint64_t>(index));
-      if (values_.exists(key))
+      try
       {
-        return;
-      }
+        std::lock_guard<std::mutex> lock(mutex_);
+        const gtsam::Key key = gtsam::Symbol('x', static_cast<uint64_t>(index));
+        if (values_.exists(key))
+        {
+          return false;
+        }
 
-      const gtsam::Pose3 prior(pose);
-      const auto noise = gtsam::noiseModel::Gaussian::Covariance(toGtsamCovariance(covariance));
+        const gtsam::Pose3 prior(pose);
+        const auto noise = gtsam::noiseModel::Gaussian::Covariance(toGtsamCovariance(covariance));
 
-      graph_.add(gtsam::PriorFactor<gtsam::Pose3>(key, prior, noise));
-      values_.insert(key, prior);
-      key_stamps_[key] = timestamp;
-    }
-
-    void addOdometryFactor(const int from_index, const int to_index, const Eigen::Matrix4d& relative_pose,
-                           const Eigen::Matrix<double, 6, 6> covariance, const double timestamp)
-    {
-      std::lock_guard<std::mutex> lock(mutex_);
-      const gtsam::Key from_key = gtsam::Symbol('x', static_cast<uint64_t>(from_index));
-      const gtsam::Key to_key = gtsam::Symbol('x', static_cast<uint64_t>(to_index));
-      if (from_key == to_key)
-      {
-        return;
-      }
-
-      const gtsam::Pose3 relative(relative_pose);
-      const auto noise = gtsam::noiseModel::Gaussian::Covariance(toGtsamCovariance(covariance));
-
-      graph_.add(gtsam::BetweenFactor<gtsam::Pose3>(from_key, to_key, relative, noise));
-
-      if (!values_.exists(to_key) && values_.exists(from_key))
-      {
-        values_.insert(to_key, values_.at<gtsam::Pose3>(from_key) * relative);
-        key_stamps_[to_key] = timestamp;
-      }
-    }
-
-    void addRegisFactor(const int index, const Eigen::Matrix4d& measurement,
-                        const Eigen::MatrixXd& sqrt_information, const double timestamp)
-    {
-      std::lock_guard<std::mutex> lock(mutex_);
-      const gtsam::Key key = gtsam::Symbol('x', static_cast<uint64_t>(index));
-      const gtsam::Pose3 pose(measurement);
-
-      graph_.emplace_shared<ProjectedPoseFactor>(key, pose, sqrt_information);
-
-      if (!values_.exists(key))
-      {
-        values_.insert(key, pose);
+        graph_.add(gtsam::PriorFactor<gtsam::Pose3>(key, prior, noise));
+        values_.insert(key, prior);
         key_stamps_[key] = timestamp;
       }
+      catch (const std::exception&)
+      {
+        return false;
+      }
+      notifyChange();
+      return true;
+    }
+
+    /**@brief 添加里程计因子（相邻关键帧之间的相对约束）
+     * **/
+    bool addOdometryFactor(const int from_index, const int to_index, const Eigen::Matrix4d& relative_pose,
+                           const Eigen::Matrix<double, 6, 6> covariance, const double timestamp)
+    {
+      return addRelativeFactor(from_index, to_index, relative_pose, covariance, timestamp);
+    }
+
+    /**@brief 添加配准因子（GICP 得到的相对位姿约束）
+     * **/
+    bool addRegistrationFactor(const int from_index, const int to_index, const Eigen::Matrix4d& relative_pose,
+                               const Eigen::Matrix<double, 6, 6> covariance, const double timestamp)
+    {
+      return addRelativeFactor(from_index, to_index, relative_pose, covariance, timestamp);
+    }
+
+    /**@brief 添加运行时配准因子
+     * **/
+    bool addRegisFactor(const int index, const Eigen::Matrix4d& measurement,
+                        const Eigen::MatrixXd& sqrt_information, const double timestamp)
+    {
+      try
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const gtsam::Key key = gtsam::Symbol('x', static_cast<uint64_t>(index));
+        const gtsam::Pose3 pose(measurement);
+
+        graph_.emplace_shared<ProjectedPoseFactor>(key, pose, sqrt_information);
+
+        if (!values_.exists(key))
+        {
+          values_.insert(key, pose);
+          key_stamps_[key] = timestamp;
+        }
+      }
+      catch (const std::exception&)
+      {
+        return false;
+      }
+      notifyChange();
+      return true;
     }
 
     /**@brief 执行非线性最小二乘优化
@@ -141,7 +165,7 @@ namespace dx_localization
       result.reserve(indices.size());
       for (const int index : indices)
       {
-        const gtsam::Key key = gtsam::Symbol('x', static_cast<uint64_t>(index));
+        const gtsam::Key key = gtsam::Symbol('x', static_cast<std::uint64_t>(index));
         if (values_.exists(key))
         {
           result.emplace_back(index, values_.at<gtsam::Pose3>(key).matrix());
@@ -159,6 +183,53 @@ namespace dx_localization
     }
 
   private:
+    bool addRelativeFactor(const int from_index, const int to_index, const Eigen::Matrix4d& relative_pose,
+                           const Eigen::Matrix<double, 6, 6> covariance, const double timestamp)
+    {
+      try
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const gtsam::Key from_key = gtsam::Symbol('x', static_cast<uint64_t>(from_index));
+        const gtsam::Key to_key = gtsam::Symbol('x', static_cast<uint64_t>(to_index));
+        if (from_key == to_key)
+        {
+          return false;
+        }
+
+        const gtsam::Pose3 relative(relative_pose);
+        const auto noise = gtsam::noiseModel::Gaussian::Covariance(toGtsamCovariance(covariance));
+
+        graph_.add(gtsam::BetweenFactor<gtsam::Pose3>(from_key, to_key, relative, noise));
+
+        if (!values_.exists(to_key) && values_.exists(from_key))
+        {
+          values_.insert(to_key, values_.at<gtsam::Pose3>(from_key) * relative);
+          key_stamps_[to_key] = timestamp;
+        }
+      }
+      catch (const std::exception&)
+      {
+        return false;
+      }
+      notifyChange();
+      return true;
+    }
+
+    /**@brief 成功修改因子图时调用，可触发由外部注册的回调
+     * **/
+    void notifyChange()
+    {
+      std::function<void()> callback;
+      {
+        std::lock_guard<std::mutex> lock(callback_mutex_);
+        callback = change_callback_;
+      }
+      if (callback)
+      {
+        callback();
+      }
+    }
+
     static Eigen::Matrix<double, 6, 6> toGtsamCovariance(const Eigen::Matrix<double, 6, 6>& covariance)
     {
       constexpr int order[6] = {3, 4, 5, 0, 1, 2};
@@ -177,6 +248,8 @@ namespace dx_localization
     gtsam::Values values_;
     std::unordered_map<gtsam::Key, double> key_stamps_;
     mutable std::mutex mutex_;
+    std::mutex callback_mutex_;
+    std::function<void()> change_callback_;
   };
 }
 

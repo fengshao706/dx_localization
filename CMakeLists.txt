@@ -31,6 +31,7 @@ find_package(Eigen3 REQUIRED)
 find_package(GTSAM REQUIRED)
 find_package(nlohmann_json REQUIRED)
 find_package(small_gicp REQUIRED)
+find_package(Threads REQUIRED)
 
 
 ## Uncomment this if the package has a setup.py. This macro ensures
@@ -173,6 +174,7 @@ include_directories(
    ${PCL_LIBRARIES}
    nlohmann_json::nlohmann_json
    small_gicp::small_gicp
+   Threads::Threads
  )
 
 #############

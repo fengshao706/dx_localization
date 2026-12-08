@@ -27,7 +27,9 @@
     "history_frame_num": 10,
     "tracking_frame": 5,
     "odom_history_num": 200,
-    "sync_tolerance": 0.05
+    "sync_tolerance": 0.05,
+    "odom_trans_std": 0.05,
+    "odom_rot_std": 0.02
   },
   "gicp": {
     "enable": true,
@@ -63,6 +65,13 @@
     "max_adjacent_frame_time_interval": 3.0,
     "distance_threshold": 1.0,
     "rotation_threshold": 0.3
+  },
+  "localization": {
+    "frontend_queue_capacity": 2,
+    "registration_queue_capacity": 8,
+    "submap_count": 5,
+    "submap_radius": 10.0,
+    "max_keyframes": 0
   },
   "common": {
     "queue_size": 10,

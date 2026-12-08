@@ -23,8 +23,8 @@
 #include <tf2_ros/buffer.h>
 #include <small_gicp/registration/registration_helper.hpp>
 
-#include "../common/config_server.hpp"
-#include "../common/types.hpp"
+#include "common/config_server.hpp"
+#include "common/types.hpp"
 
 namespace dx_localization
 {
@@ -245,6 +245,79 @@ namespace dx_localization
       }
 
       return anchor_pose.allFinite();
+    }
+
+    /**@brief 运行时局部配准：当前关键帧点云与目标子图
+     *@param source_cloud 当前关键帧点云（当前 sensor 系）
+     *@param target_cloud 目标子图（中心关键帧 sensor 系）
+     *@param initial_guess T_target_source 初值
+     *@param relative_pose 输出 T_target_source
+     *@param covariance 输出 6x6 协方差（平移在前）
+     *@return 配准成功时为 true
+     * **/
+    bool regisLocal(const pcl::PointCloud<pcl::PointXYZI>::ConstPtr& source_cloud,
+                    const pcl::PointCloud<pcl::PointXYZI>::ConstPtr& target_cloud,
+                    const Eigen::Matrix4d& initial_guess,
+                    Eigen::Matrix4d& relative_pose,
+                    Eigen::Matrix<double, 6, 6>& covariance)
+    {
+      relative_pose = Eigen::Matrix4d::Identity();
+      covariance.setZero();
+      if (!initialized_ || !source_cloud || source_cloud->empty() ||
+          !target_cloud || target_cloud->empty() || !initial_guess.allFinite())
+      {
+        return false;
+      }
+
+      const int num_neighbors = config_server_.get<int>("gicp/num_neighbors", 20);
+      const double min_inlier_ratio = config_server_.get<double>("gicp/min_inlier_ratio", 0.5);
+
+      try
+      {
+        const auto source_preprocessed = small_gicp::preprocess_points(
+          toPointVector(*source_cloud), setting_.downsampling_resolution, num_neighbors, setting_.num_threads);
+        const auto target_preprocessed = small_gicp::preprocess_points(
+          toPointVector(*target_cloud), setting_.downsampling_resolution, num_neighbors, setting_.num_threads);
+        if (!source_preprocessed.first || !target_preprocessed.first ||
+            source_preprocessed.first->size() <= static_cast<std::size_t>(num_neighbors) ||
+            target_preprocessed.first->size() <= static_cast<std::size_t>(num_neighbors))
+        {
+          return false;
+        }
+
+        Eigen::Isometry3d init = Eigen::Isometry3d::Identity();
+        init.matrix() = initial_guess;
+        const small_gicp::RegistrationResult result = small_gicp::align(
+          *target_preprocessed.first, *source_preprocessed.first, *target_preprocessed.second, init, setting_);
+        if (!result.converged)
+        {
+          return false;
+        }
+
+        const double inlier_ratio =
+          static_cast<double>(result.num_inliers) / static_cast<double>(source_preprocessed.first->size());
+        if (inlier_ratio < min_inlier_ratio)
+        {
+          return false;
+        }
+
+        Eigen::Matrix<double, 6, 6> rotation_first_covariance;
+        double min_eigenvalue = 0.0;
+        double condition = 0.0;
+        if (!validateAnchorObservability(result, rotation_first_covariance, min_eigenvalue, condition))
+        {
+          return false;
+        }
+
+        relative_pose = result.T_target_source.matrix();
+        covariance = toTranslationFirstCovariance(rotation_first_covariance);
+        return relative_pose.allFinite();
+      }
+      catch (const std::exception& ex)
+      {
+        ROS_WARN("Local GICP failed: %s", ex.what());
+        return false;
+      }
     }
 
   private:

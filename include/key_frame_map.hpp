@@ -59,6 +59,18 @@ namespace dx_localization
       return keyframes_.size();
     }
 
+    /**@brief 返回当前保留的全部关键帧索引
+     * **/
+    [[nodiscard]] std::vector<int> indices() const {
+      std::lock_guard<std::mutex> lock(mutex_);
+      std::vector<int> result;
+      result.reserve(keyframes_.size());
+      for (const auto& keyframe : keyframes_) {
+        result.push_back(keyframe.index);
+      }
+      return result;
+    }
+
     /**@brief 返回当前运行时关键帧版本号
      * **/
     std::uint64_t revision() const {
@@ -212,7 +224,7 @@ namespace dx_localization
         }
         const std::size_t offset = static_cast<std::size_t>(index - first_index_);
         if (offset < keyframes_.size() && keyframes_[offset].index == index) {
-          changed = changed || !keyframes_[offset].optimized_pose.isApprox(pose, 0.0);
+          changed = changed || !keyframes_[offset].optimized_pose.isApprox(pose, 1.0e-6);
           keyframes_[offset].optimized_pose = pose;
         }
       }
@@ -241,10 +253,11 @@ namespace dx_localization
      *@param center_index 关键帧逻辑索引
      *@param count k近邻数量
      *@param radius 搜索半径
+     *@param exclude_index 需要排除的关键帧索引（例如当前帧自身），-1 表示不排除
      *@return 合并后的点云
      * **/
     pcl::PointCloud<pcl::PointXYZI>::Ptr buildSpatialSubmap(int center_index, std::size_t count,
-                                           double radius) const {
+                                           double radius, int exclude_index = -1) const {
       const auto index = spatialIndex();
       const auto center =
           std::lower_bound(index->frames.begin(), index->frames.end(), center_index,
@@ -254,6 +267,11 @@ namespace dx_localization
       const auto center_offset = static_cast<std::size_t>(center - index->frames.begin());
       auto selected = index->nearest(center->optimized_pose.block<3, 1>(0, 3),
                                      std::max<std::size_t>(1, count), radius);
+      if (exclude_index >= 0) {
+        selected.erase(std::remove_if(selected.begin(), selected.end(),
+                                      [&](std::size_t offset) { return index->frames[offset].index == exclude_index; }),
+                       selected.end());
+      }
       if (std::find(selected.begin(), selected.end(), center_offset) == selected.end()) { //找不到中心关键帧时，将距离最远的那一帧弹出，然后将中心关键帧加入
         if (selected.size() >= std::max<std::size_t>(1, count))
           selected.pop_back();
