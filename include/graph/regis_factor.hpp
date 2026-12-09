@@ -22,6 +22,7 @@
 #include <tf2/exceptions.h>
 #include <tf2_ros/buffer.h>
 #include <small_gicp/registration/registration_helper.hpp>
+#include <Scancontext/Scancontext.h>
 
 #include "common/config_server.hpp"
 #include "common/types.hpp"
@@ -56,9 +57,60 @@ namespace dx_localization
       return true;
     }
 
+    /**@brief 用 Scan Context 在先验关键帧描述子里检索候选
+     *@param cloud 当前帧点云
+     *@return 按SC距离升序的候选数组
+     * **/
+    std::vector<ScanContextCandidate> searchCandidates(const pcl::PointCloud<pcl::PointXYZI>& cloud) const
+    {
+      std::vector<ScanContextCandidate> result;
+      if (cloud.empty() || prior_map_frames_.empty())
+      {
+        return result;
+      }
+
+      const int top_k = std::max(1, config_server_.get<int>("scan_context/top_k", 5));
+      const double threshold = config_server_.get<double>("scan_context/dist_threshold", 0.5);
+      const double yaw_sign = config_server_.get<double>("scan_context/yaw_sign", -1.0);
+
+      SCManager sc_manager;
+      pcl::PointCloud<SCPointType> scan = cloud;
+      Eigen::MatrixXd current_descriptor = sc_manager.makeScancontext(scan);
+
+      for (std::size_t i = 0; i < prior_map_frames_.size(); ++i)
+      {
+        if (prior_map_frames_[i].descriptor.size() == 0)
+        {
+          continue;
+        }
+        Eigen::MatrixXd prior_descriptor = prior_map_frames_[i].descriptor;
+        const std::pair<double, int> distance_yaw = sc_manager.distanceBtnScanContext(current_descriptor, prior_descriptor);
+        const double distance = distance_yaw.first;
+        if (!std::isfinite(distance) || distance > threshold)
+        {
+          continue;
+        }
+
+        ScanContextCandidate candidate;
+        candidate.index = static_cast<int>(i);
+        candidate.distance = distance;
+        candidate.yaw = yaw_sign * static_cast<double>(distance_yaw.second) * sc_manager.PC_UNIT_SECTORANGLE * M_PI / 180.0;
+        result.push_back(candidate);
+      }
+
+      std::sort(result.begin(), result.end(), [](const ScanContextCandidate& a, const ScanContextCandidate& b) {
+        return a.distance < b.distance;
+      });
+      if (result.size() > static_cast<std::size_t>(top_k))
+      {
+        result.resize(static_cast<std::size_t>(top_k));
+      }
+      return result;
+    }
+
     /**@brief 初始化和恢复时的重定位配准
      *@param frontend_frames 前端帧数组对象
-     *@param candidate_indices 由SC检索出来的候选先验帧下标数组
+     *@param candidates 由SC检索出来的候选先验帧（含 yaw）
      *@param tf_buffer tf_buffer引用对象
      *@param anchor_pose 输出的锚点位姿
      *@param anchor_covariance 输出的锚点协方差
@@ -66,7 +118,7 @@ namespace dx_localization
      *@return 配准成功时为true
      * **/
     bool regisPrior(const std::vector<FrontendFrame>& frontend_frames,
-                    const std::vector<int>& candidate_indices,
+                    const std::vector<ScanContextCandidate>& candidates,
                     const tf2_ros::Buffer& tf_buffer,
                     Eigen::Matrix4d& anchor_pose,
                     Eigen::Matrix<double, 6, 6>& anchor_covariance,
@@ -88,7 +140,7 @@ namespace dx_localization
         ROS_WARN("Not enough frontend frames: %zu < %d", frontend_frames.size(), frame_num);
         return false;
       }
-      if (candidate_indices.empty())
+      if (candidates.empty())
       {
         ROS_WARN("No scan context candidates for anchor registration");
         return false;
@@ -173,8 +225,9 @@ namespace dx_localization
                 std::shared_ptr<small_gicp::KdTree<small_gicp::PointCloud>>> target_preprocessed;
       bool found = false;
       AnchorQuality best_quality;
-      for (const int index : candidate_indices)
+      for (const ScanContextCandidate& candidate : candidates)
       {
+        const int index = candidate.index;
         if (index < 0 || index >= static_cast<int>(prior_map_frames_.size()))
         {
           ROS_WARN("Invalid candidate index %d", index);
@@ -195,8 +248,13 @@ namespace dx_localization
           {
             continue;
           }
+          Eigen::Isometry3d init = Eigen::Isometry3d::Identity();
+          if (std::isfinite(candidate.yaw))
+          {
+            init.linear() = Eigen::AngleAxisd(candidate.yaw, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+          }
           result = small_gicp::align(*target_preprocessed.first, *source_preprocessed.first, *target_preprocessed.second,
-                                     Eigen::Isometry3d::Identity(), setting_);
+                                     init, setting_);
         }
         catch (const std::exception& ex)
         {
@@ -253,16 +311,19 @@ namespace dx_localization
      *@param initial_guess T_target_source 初值
      *@param relative_pose 输出 T_target_source
      *@param covariance 输出 6x6 协方差（平移在前）
+     *@param quality 输出配准质量（内点率/RMSE/可观性）
      *@return 配准成功时为 true
      * **/
     bool regisLocal(const pcl::PointCloud<pcl::PointXYZI>::ConstPtr& source_cloud,
                     const pcl::PointCloud<pcl::PointXYZI>::ConstPtr& target_cloud,
                     const Eigen::Matrix4d& initial_guess,
                     Eigen::Matrix4d& relative_pose,
-                    Eigen::Matrix<double, 6, 6>& covariance)
+                    Eigen::Matrix<double, 6, 6>& covariance,
+                    RegistrationQuality& quality)
     {
       relative_pose = Eigen::Matrix4d::Identity();
       covariance.setZero();
+      quality = RegistrationQuality();
       if (!initialized_ || !source_cloud || source_cloud->empty() ||
           !target_cloud || target_cloud->empty() || !initial_guess.allFinite())
       {
@@ -311,7 +372,13 @@ namespace dx_localization
 
         relative_pose = result.T_target_source.matrix();
         covariance = toTranslationFirstCovariance(rotation_first_covariance);
-        return relative_pose.allFinite();
+
+        quality.ok = relative_pose.allFinite();
+        quality.inlier_ratio = inlier_ratio;
+        quality.rmse = calculateGeometricRmse(result, *source_preprocessed.first, *target_preprocessed.second);
+        quality.min_eigenvalue = min_eigenvalue;
+        quality.condition = condition;
+        return quality.ok;
       }
       catch (const std::exception& ex)
       {

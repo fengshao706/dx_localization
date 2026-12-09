@@ -73,6 +73,20 @@
     "submap_radius": 10.0,
     "max_keyframes": 0
   },
+  "state_machine": {
+    "timer_hz": 10.0,
+    "accept_translation": 0.5,
+    "accept_rotation": 0.2,
+    "max_speed": 3.0,
+    "max_angular_speed": 2.0,
+    "frontend_timeout": 0.5,
+    "conflicts_to_degraded": 1,
+    "conflicts_to_suspect": 3,
+    "registration_failures_to_suspect": 3,
+    "lost_after_failures": 3,
+    "recovery_backoff": 1.0,
+    "recovery_backoff_max": 10.0
+  },
   "common": {
     "queue_size": 10,
     "buffer_capacity": 10,

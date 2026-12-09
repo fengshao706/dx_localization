@@ -40,6 +40,20 @@ namespace dx_localization
     std::vector<FrontendFrame> source_frames;
   };
 
+  struct ScanContextCandidate {
+    int index = -1;
+    double yaw = 0.0;
+    double distance = 0.0;
+  };
+
+  struct RegistrationQuality {
+    bool ok = false;
+    double inlier_ratio = 0.0;
+    double rmse = 0.0;
+    double min_eigenvalue = 0.0;
+    double condition = 0.0;
+  };
+
   struct Keyframe {
     int index = -1;
     std::uint64_t epoch = 0;
