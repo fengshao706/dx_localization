@@ -32,6 +32,7 @@ namespace dx_localization
   struct OdomSample {
     ros::Time timestamp{};
     Eigen::Matrix4d pose = Eigen::Matrix4d::Identity();
+    std::string frame_id{};
   };
 
   struct TrackingSourceSnapshot {

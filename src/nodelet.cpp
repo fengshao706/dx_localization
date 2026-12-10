@@ -7,13 +7,13 @@
 #include <memory>
 #include <tf2_ros/buffer.h>
 #include <tf2_ros/transform_listener.h>
-#include "../include/common/config_server.hpp"
-#include "../include/common/state_machine.hpp"
+#include "common/config_server.hpp"
+#include "common/state_machine.hpp"
 #include "initialize.hpp"
-#include "../include/common/types.hpp"
-#include "../include/graph/regis_factor.hpp"
-#include "../include/graph/graph_manager.hpp"
-#include "../include/graph/scancontext_factor.hpp"
+#include "common/types.hpp"
+#include "graph/regis_factor.hpp"
+#include "graph/graph_manager.hpp"
+#include "graph/scancontext_factor.hpp"
 #include "localization_manager.hpp"
 #include "key_frame_map.hpp"
 

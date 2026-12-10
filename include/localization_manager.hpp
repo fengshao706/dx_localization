@@ -26,7 +26,9 @@
 #include <pcl/point_types.h>
 #include <pcl_conversions/pcl_conversions.h>
 #include <sensor_msgs/PointCloud2.h>
+#include <std_srvs/Trigger.h>
 #include <tf2_ros/buffer.h>
+#include <tf2_ros/transform_broadcaster.h>
 #include "common/config_server.hpp"
 #include "common/state_machine.hpp"
 #include "common/types.hpp"
@@ -100,7 +102,7 @@ namespace dx_localization
       {
         odom_frames_.clear();
       }
-      odom_frames_.push_back(OdomSample{stamp, *matrix});
+      odom_frames_.push_back(OdomSample{stamp, *matrix, odometry.header.frame_id});
       const std::size_t max_frames = static_cast<std::size_t>(std::max(1, config_server_.get<int>("frontend/odom_history_num", 200)));
       while (odom_frames_.size() > max_frames)
       {
@@ -232,6 +234,18 @@ namespace dx_localization
     {
       std::lock_guard<std::mutex> lock(mutex_);
       return poseAtLocked(timestamp, tolerance_seconds);
+    }
+
+    /**@brief 获取最新一条里程计样本
+     * **/
+    std::optional<OdomSample> latestOdometry() const
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (odom_frames_.empty())
+      {
+        return std::nullopt;
+      }
+      return odom_frames_.back();
     }
 
   private:
@@ -373,6 +387,7 @@ namespace dx_localization
   struct RecoveryRequest
   {
     RecoveryMode mode = RecoveryMode::Full;
+    bool reset_frontend = false;
   };
 
   class LocalizationManager
@@ -394,6 +409,27 @@ namespace dx_localization
       const std::string cloud_topic = config_server.get<std::string>("ros/cloud_registered_body_topic", "/cloud_registered_body");
       const int queue_size = config_server.get<int>("common/queue_size", 10);
       sync_tolerance_ = config_server.get<double>("frontend/sync_tolerance", 0.05);
+
+      publisher_enable_ = config_server.get<bool>("publisher/enable", true);
+      publisher_use_prediction_ = config_server.get<bool>("publisher/use_odom_prediction", true);
+      publisher_max_prediction_gap_ = config_server.get<double>("publisher/max_prediction_gap", 1.0);
+      map_frame_ = config_server.get<std::string>("ros/globalmap_frame", "map");
+      odom_frame_ = config_server.get<std::string>("publisher/odom_frame", "camera_init");
+      cloud_frame_ = config_server.get<std::string>("ros/cloud_frame", "body");
+
+      reset_service_ = config_server.get<std::string>("frontend/reset_service", "/pointlio/reset");
+      reset_timeout_ = std::max(0.1, config_server.get<double>("frontend/reset_timeout", 5.0));
+      const int tracking_frame = std::max(1, config_server.get<int>("frontend/tracking_frame", 5));
+      const int gicp_frame_num = std::max(1, config_server.get<int>("gicp/frame_num", 5));
+      reset_settle_frames_ = std::min(tracking_frame,
+                                      std::max(gicp_frame_num,
+                                               config_server.get<int>("frontend/reset_settle_frames", 3)));
+      if (!reset_service_.empty())
+      {
+        reset_client_ = nh.serviceClient<std_srvs::Trigger>(reset_service_, true);
+      }
+      odom_pub_ = nh.advertise<nav_msgs::Odometry>(
+        config_server.get<std::string>("publisher/odometry_topic", "/localization/odometry"), queue_size);
 
       regis_factor_.initialize();
       graph_manager_.setChangeCallback([this]() { markOptimizationDirty(); });
@@ -419,23 +455,11 @@ namespace dx_localization
       return snapshot_;
     }
 
-    /**@brief 获取当前应对外输出的位姿：SUSPECT/LOST 冻结在可信位姿
+    /**@brief 获取当前应对外输出的位姿
      * **/
     std::optional<Eigen::Matrix4d> currentOutputPose() const
     {
-      const LocalizationStatus status = status_.load();
-      if (status == LocalizationStatus::Suspect || status == LocalizationStatus::Lost)
-      {
-        std::lock_guard<std::mutex> lock(state_mutex_);
-        return trusted_pose_;
-      }
-
-      Keyframe latest;
-      if (key_frame_map_.getLatest(&latest))
-      {
-        return latest.optimized_pose;
-      }
-      return std::nullopt;
+      return computeOutputPose();
     }
 
     FrontendFramesManager frames_;
@@ -460,6 +484,7 @@ namespace dx_localization
       auto frame = frames_.submitCloud(msg->header.stamp, cloud, sync_tolerance_);
       if (frame)
       {
+        last_frame_time_.store(frame->timestamp.toSec());
         frontend_queue_.push(std::move(*frame));
       }
     }
@@ -477,6 +502,42 @@ namespace dx_localization
       covariance(0, 0) = covariance(1, 1) = covariance(2, 2) = trans_var;
       covariance(3, 3) = covariance(4, 4) = covariance(5, 5) = rot_var;
       return covariance;
+    }
+
+    /**@brief 获取优化后的位姿
+     * **/
+    std::optional<Eigen::Matrix4d> computeOutputPose() const
+    {
+      const LocalizationStatus status = status_.load();
+      if (status == LocalizationStatus::Initializing)
+      {
+        return std::nullopt;
+      }
+      if (status == LocalizationStatus::Suspect || status == LocalizationStatus::Lost)
+      {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        return trusted_pose_;
+      }
+
+      Keyframe latest;
+      if (!key_frame_map_.getLatest(&latest))
+      {
+        return std::nullopt;
+      }
+
+      if (publisher_use_prediction_)
+      {
+        const auto odometry = frames_.latestOdometry();
+        if (odometry && odometry->timestamp.toSec() > latest.timestamp)
+        {
+          const double gap = odometry->timestamp.toSec() - latest.timestamp;
+          if (gap <= publisher_max_prediction_gap_)
+          {
+            return latest.optimized_pose * (latest.odom_pose.inverse() * odometry->pose);
+          }
+        }
+      }
+      return latest.optimized_pose;
     }
 
     /**@brief 添加新因子时，标记原优化数据为脏数据，即告知优化线程允许优化
@@ -537,6 +598,10 @@ namespace dx_localization
       FrontendFrame frame; //最早入队的帧
       while (!stopping_ && frontend_queue_.pop(frame))
       {
+        if (frontend_suspended_.load())
+        {
+          continue;
+        }
         const std::uint64_t generation = generation_.load();
         if (frame.epoch != frames_.currentEpoch() || !key_frame_map_.shouldCreateKeyframe(frame)) //从缓冲区里面获取最旧的帧，判断其代次与当前队列的代次是否相同，以及是否需要建关键帧，不需要就跳过
         {
@@ -688,8 +753,55 @@ namespace dx_localization
       RecoveryRequest request;
       while (!stopping_ && relocalization_queue_.pop(request))
       {
-        const std::uint64_t generation = generation_.load();
-        const auto snapshot = frames_.captureLatest(0);
+        std::uint64_t generation = generation_.load();
+        const bool hard_reset = request.reset_frontend && !reset_service_.empty() &&
+                                reset_client_.waitForExistence(ros::Duration(0.2));
+        if (request.reset_frontend && !hard_reset)
+        {
+          ROS_WARN("frontend reset service %s is unavailable, fallback to soft reset", reset_service_.c_str());
+        }
+
+        std::optional<TrackingSourceSnapshot> snapshot;
+        if (hard_reset)
+        {
+          {
+            std::lock_guard<std::mutex> lock(backend_mutex_);
+            ++generation_;
+            frontend_suspended_.store(true);
+            graph_manager_.reset();
+            key_frame_map_.clear();
+            frontend_queue_.clear();
+            registration_queue_.clear();
+          }
+          generation = generation_.load();
+
+          std_srvs::Trigger trigger;
+          if (!reset_client_.call(trigger) || !trigger.response.success)
+          {
+            ROS_ERROR("failed to reset frontend via service %s", reset_service_.c_str());
+            recordRelocalizationResult(false);
+            continue;
+          }
+          frontend_reset_applied_.store(true);
+          {
+            std::lock_guard<std::mutex> lock(backend_mutex_);
+            frames_.reset(ros::Time::now());
+            frontend_queue_.clear();
+          }
+
+          snapshot = waitForFreshSnapshot(generation);
+          if (!snapshot)
+          {
+            recordRelocalizationResult(false);
+            continue;
+          }
+          frontend_reset_done_.store(true);
+        }
+        else
+        {
+          snapshot = frames_.captureLatest(0);
+        }
+
         if (!snapshot || snapshot->source_frames.empty() ||
             !snapshot->reference.cloud_ptr || snapshot->reference.cloud_ptr->empty())
         {
@@ -714,6 +826,7 @@ namespace dx_localization
           continue;
         }
 
+        const bool frontend_already_reset = frontend_suspended_.load();
         bool success = false;
         {
           std::lock_guard<std::mutex> lock(backend_mutex_);
@@ -722,7 +835,7 @@ namespace dx_localization
             ++generation_;
             graph_manager_.reset();
             key_frame_map_.clear();
-            if (request.mode == RecoveryMode::Full)
+            if (request.mode == RecoveryMode::Full && !frontend_already_reset)
             {
               frames_.reset(snapshot->reference.timestamp);
               frontend_queue_.clear();
@@ -737,10 +850,46 @@ namespace dx_localization
               graph_manager_.addPriorFactor(anchor_key, anchor_pose, anchor_covariance, anchor_frame.timestamp.toSec());
               success = true;
             }
+
+            if (success)
+            {
+              last_frame_time_.store(ros::Time::now().toSec());
+              registration_fail_streak_.store(0);
+              optimize_fail_streak_.store(0);
+              speed_.store(0.0);
+              angular_speed_.store(0.0);
+              frontend_suspended_.store(false);
+            }
           }
         }
         recordRelocalizationResult(success);
       }
+    }
+
+    std::optional<TrackingSourceSnapshot> waitForFreshSnapshot(const std::uint64_t generation)
+    {
+      const double deadline = ros::Time::now().toSec() + reset_timeout_;
+      while (!stopping_)
+      {
+        if (generation_.load() != generation)
+        {
+          return std::nullopt;
+        }
+
+        auto snapshot = frames_.captureLatest(0);
+        if (snapshot && snapshot->reference.epoch == frames_.currentEpoch() &&
+            snapshot->source_frames.size() >= static_cast<std::size_t>(reset_settle_frames_))
+        {
+          return snapshot;
+        }
+
+        if (ros::Time::now().toSec() >= deadline)
+        {
+          break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      }
+      return std::nullopt;
     }
 
     void recordRelocalizationResult(const bool success)
@@ -855,7 +1004,7 @@ namespace dx_localization
           }
           else
           {
-            requestRecoveryIfDue(RecoveryMode::Full, now, backoff_base, backoff_max);
+            requestRecoveryIfDue(RecoveryMode::Full, false, now, backoff_base, backoff_max);
           }
           break;
 
@@ -919,11 +1068,13 @@ namespace dx_localization
             }
             if (suspect_failures_ >= lost_after_failures || estimator_fault)
             {
+              frontend_reset_applied_.store(false);
+              frontend_reset_done_.store(false);
               status = LocalizationStatus::Lost;
             }
             else
             {
-              requestRecoveryIfDue(RecoveryMode::Light, now, backoff_base, backoff_max);
+              requestRecoveryIfDue(RecoveryMode::Light, false, now, backoff_base, backoff_max);
             }
           }
           break;
@@ -935,6 +1086,8 @@ namespace dx_localization
             conflict_streak_ = 0;
             suspect_failures_ = 0;
             recovery_attempts_ = 0;
+            frontend_reset_applied_.store(false);
+            frontend_reset_done_.store(false);
             updateTrustedPose();
           }
           else
@@ -943,18 +1096,21 @@ namespace dx_localization
             {
               ++recovery_attempts_;
             }
-            requestRecoveryIfDue(RecoveryMode::Full, now, backoff_base, backoff_max);
+            requestRecoveryIfDue(RecoveryMode::Full,
+                                 !frontend_reset_applied_.load() && !reset_service_.empty(),
+                                 now, backoff_base, backoff_max);
           }
           break;
       }
 
       status_.store(status);
       publishSnapshot(status, previous);
+      publishPose();
     }
 
     /**@brief 在没有在途请求且距离上一次发起重定位的时刻之间的时间间隔超出指定时间时向重定位序列插入一条重定位请求
      * **/
-    void requestRecoveryIfDue(const RecoveryMode mode, const double now,
+    void requestRecoveryIfDue(const RecoveryMode mode, const bool reset_frontend, const double now,
                               const double backoff_base, const double backoff_max)
     {
       if (relocalization_requested_.exchange(true)) //已发出重定位请求的情况
@@ -971,7 +1127,7 @@ namespace dx_localization
 
       relocalization_done_.store(false);
       relocalization_success_.store(false);
-      if (!relocalization_queue_.push(RecoveryRequest{mode}))
+      if (!relocalization_queue_.push(RecoveryRequest{mode, reset_frontend}))
       {
         relocalization_requested_.store(false);
         return;
@@ -1012,6 +1168,63 @@ namespace dx_localization
       }
     }
 
+    /**@brief 发布里程计话题以及tf变换
+     * **/
+    void publishPose()
+    {
+      if (!publisher_enable_)
+      {
+        return;
+      }
+
+      const auto body_pose = computeOutputPose();
+      if (!body_pose)
+      {
+        return;
+      }
+
+      const ros::Time stamp = ros::Time::now();
+      const auto odometry = frames_.latestOdometry();
+
+      nav_msgs::Odometry odometry_msg{};
+      odometry_msg.header.stamp = stamp;
+      odometry_msg.header.frame_id = map_frame_;
+      odometry_msg.child_frame_id = cloud_frame_;
+      odometry_msg.pose.pose = matrixToPose(*body_pose);
+      odom_pub_.publish(odometry_msg);
+
+      std::string odom_frame = odom_frame_;
+      Eigen::Matrix4d map_to_odom = Eigen::Matrix4d::Identity();
+      if (odometry)
+      {
+        if (!odometry->frame_id.empty())
+        {
+          odom_frame = odometry->frame_id;
+        }
+        map_to_odom = (*body_pose) * odometry->pose.inverse();
+      }
+      else
+      {
+        Keyframe latest;
+        if (!key_frame_map_.getLatest(&latest))
+        {
+          return;
+        }
+        map_to_odom = latest.optimized_pose * latest.odom_pose.inverse();
+      }
+
+      const geometry_msgs::Pose map_to_odom_pose = matrixToPose(map_to_odom);
+      geometry_msgs::TransformStamped transform{};
+      transform.header.stamp = stamp;
+      transform.header.frame_id = map_frame_;
+      transform.child_frame_id = odom_frame;
+      transform.transform.translation.x = map_to_odom_pose.position.x;
+      transform.transform.translation.y = map_to_odom_pose.position.y;
+      transform.transform.translation.z = map_to_odom_pose.position.z;
+      transform.transform.rotation = map_to_odom_pose.orientation;
+      tf_broadcaster_.sendTransform(transform);
+    }
+
     static geometry_msgs::Pose matrixToPose(const Eigen::Matrix4d& matrix)
     {
       Eigen::Quaterniond rotation(matrix.block<3, 3>(0, 0));
@@ -1033,6 +1246,23 @@ namespace dx_localization
     ros::Subscriber odometry_sub_;
     ros::Subscriber cloud_sub_;
     double sync_tolerance_ = 0.05;
+
+    ros::Publisher odom_pub_;
+    tf2_ros::TransformBroadcaster tf_broadcaster_;
+    bool publisher_enable_ = true;
+    bool publisher_use_prediction_ = true;
+    double publisher_max_prediction_gap_ = 1.0;
+    std::string map_frame_ = "map";
+    std::string odom_frame_ = "camera_init";
+    std::string cloud_frame_ = "body";
+
+    ros::ServiceClient reset_client_;
+    std::string reset_service_ = "/pointlio/reset";
+    double reset_timeout_ = 5.0;
+    int reset_settle_frames_ = 3;
+    std::atomic<bool> frontend_reset_applied_{false};
+    std::atomic<bool> frontend_reset_done_{false};
+    std::atomic<bool> frontend_suspended_{false};
 
     std::atomic<bool> stopping_{false};
     std::atomic<bool> relocalization_requested_{false};

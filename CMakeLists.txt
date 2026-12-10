@@ -19,6 +19,7 @@ find_package(catkin REQUIRED COMPONENTS
   roscpp
   sensor_msgs
   std_msgs
+  std_srvs
   tf2
   tf2_geometry_msgs
   tf2_ros
@@ -174,6 +175,7 @@ include_directories(
    ${PCL_LIBRARIES}
    nlohmann_json::nlohmann_json
    small_gicp::small_gicp
+   gtsam
    Threads::Threads
  )
 

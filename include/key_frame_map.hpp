@@ -387,7 +387,10 @@ namespace dx_localization
             view.offsets.push_back(i);
         }
         if (!view.offsets.empty())
+        {
           tree = std::make_unique<Tree>(3, view, nanoflann::KDTreeSingleIndexAdaptorParams(10));
+          tree->buildIndex();
+        }
       }
 
       /// 检索满足数量及半径限制的近邻，并按真实距离和索引稳定排序。

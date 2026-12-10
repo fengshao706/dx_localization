@@ -606,19 +606,28 @@ namespace dx_localization
         return nullptr;
       }
 
-      const std::string base_frame = config_server_.get<std::string>("ros/base_frame", "base_link");
+      std::string crop_frame = config_server_.get<std::string>("cropbox/frame", "");
+      if (crop_frame.empty())
+      {
+        crop_frame = config_server_.get<std::string>("ros/base_frame", "base_link");
+      }
       const std::string cloud_frame = config_server_.get<std::string>("ros/cloud_frame", "body");
       const double tf_timeout = config_server_.get<double>("gicp/tf_timeout", 0.1);
 
-      geometry_msgs::TransformStamped transform;
-      try
+      Eigen::Affine3f crop_transform = Eigen::Affine3f::Identity();
+      if (crop_frame != cloud_frame)
       {
-        transform = tf_buffer.lookupTransform(base_frame, cloud_frame, stamp, ros::Duration(tf_timeout));
-      }
-      catch (const tf2::TransformException& ex)
-      {
-        ROS_WARN("Failed to lookup transform %s -> %s: %s", base_frame.c_str(), cloud_frame.c_str(), ex.what());
-        return nullptr;
+        geometry_msgs::TransformStamped transform;
+        try
+        {
+          transform = tf_buffer.lookupTransform(crop_frame, cloud_frame, stamp, ros::Duration(tf_timeout));
+        }
+        catch (const tf2::TransformException& ex)
+        {
+          ROS_WARN("Failed to lookup transform %s -> %s: %s", crop_frame.c_str(), cloud_frame.c_str(), ex.what());
+          return nullptr;
+        }
+        crop_transform = toAffine(transform);
       }
 
       pcl::PointCloud<pcl::PointXYZI>::Ptr output(new pcl::PointCloud<pcl::PointXYZI>());
@@ -626,7 +635,7 @@ namespace dx_localization
       crop.setInputCloud(input);
       crop.setMin(Eigen::Vector4f(static_cast<float>(min_x), static_cast<float>(min_y), static_cast<float>(min_z), 1.0f));
       crop.setMax(Eigen::Vector4f(static_cast<float>(max_x), static_cast<float>(max_y), static_cast<float>(max_z), 1.0f));
-      crop.setTransform(toAffine(transform));
+      crop.setTransform(crop_transform);
       crop.setNegative(config_server_.get<bool>("cropbox/negative", true));
       crop.filter(*output);
       return output;
