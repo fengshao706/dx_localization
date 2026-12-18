@@ -28,7 +28,7 @@ namespace dx_localization
   public:
     KeyFrameMap(ConfigServer &config_server) : config_server_(config_server)
     {
-      min_adjacent_frame_time_interval_ = config_server_.get<double>("key_frame/min_adjacent_frame_time_interval", 0.5);
+      min_adjacent_frame_time_interval_ = config_server_.get<double>("key_frame/min_adjacent_frame_time_interval", 0.2);
       max_adjacent_frame_time_interval_ = config_server_.get<double>("key_frame/max_adjacent_frame_time_interval", 3.0);
       distance_threshold_ = config_server_.get<double>("key_frame/distance_threshold", 1.0);
       rotation_threshold_ = config_server_.get<double>("key_frame/rotation_threshold", 0.3);
@@ -257,13 +257,18 @@ namespace dx_localization
      *@return 合并后的点云
      * **/
     pcl::PointCloud<pcl::PointXYZI>::Ptr buildSpatialSubmap(int center_index, std::size_t count,
-                                           double radius, int exclude_index = -1) const {
+                                           double radius, int exclude_index = -1,
+                                           Eigen::Matrix4d* center_pose_out = nullptr) const {
+      if (center_pose_out)
+        *center_pose_out = Eigen::Matrix4d::Identity();
       const auto index = spatialIndex();
       const auto center =
           std::lower_bound(index->frames.begin(), index->frames.end(), center_index,
                            [](const Keyframe& frame, int value) { return frame.index < value; });
       if (center == index->frames.end() || center->index != center_index)
         return pcl::PointCloud<pcl::PointXYZI>::Ptr(new pcl::PointCloud<pcl::PointXYZI>);
+      if (center_pose_out)
+        *center_pose_out = center->optimized_pose;
       const auto center_offset = static_cast<std::size_t>(center - index->frames.begin());
       auto selected = index->nearest(center->optimized_pose.block<3, 1>(0, 3),
                                      std::max<std::size_t>(1, count), radius);

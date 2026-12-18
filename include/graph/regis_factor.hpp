@@ -19,12 +19,16 @@
 #include <pcl/common/transforms.h>
 #include <pcl/filters/crop_box.h>
 #include <pcl/point_types.h>
+#include <pcl_conversions/pcl_conversions.h>
+#include <sensor_msgs/PointCloud2.h>
 #include <tf2/exceptions.h>
 #include <tf2_ros/buffer.h>
 #include <small_gicp/registration/registration_helper.hpp>
 #include <Scancontext/Scancontext.h>
 
 #include "common/config_server.hpp"
+#include "common/logging.hpp"
+#include "common/tools.hpp"
 #include "common/types.hpp"
 
 namespace dx_localization
@@ -32,9 +36,13 @@ namespace dx_localization
   class RegisFactor
   {
   public:
-    RegisFactor(std::vector<PriorMapFrame>& prior_map_frames, ConfigServer& config_server)
-      : prior_map_frames_(prior_map_frames), config_server_(config_server)
+    RegisFactor(std::vector<PriorMapFrame>& prior_map_frames, ConfigServer& config_server,
+                const tf2_ros::Buffer& tf_buffer)
+      : prior_map_frames_(prior_map_frames), config_server_(config_server), tf_buffer_(tf_buffer)
     {
+      ros::NodeHandle nh;
+      regis_source_pub_ = nh.advertise<sensor_msgs::PointCloud2>("/localization/regis_source", 1);
+      regis_target_pub_ = nh.advertise<sensor_msgs::PointCloud2>("/localization/regis_target", 1);
     }
 
     bool initialize()
@@ -61,11 +69,14 @@ namespace dx_localization
      *@param cloud 当前帧点云
      *@return 按SC距离升序的候选数组
      * **/
-    std::vector<ScanContextCandidate> searchCandidates(const pcl::PointCloud<pcl::PointXYZI>& cloud) const
+    std::vector<ScanContextCandidate> searchCandidates(const pcl::PointCloud<pcl::PointXYZI>& cloud,
+                                                       const ros::Time& stamp = ros::Time(0)) const
     {
       std::vector<ScanContextCandidate> result;
       if (cloud.empty() || prior_map_frames_.empty())
       {
+        DX_LOG_ERROR("relocalization", "scan context search skipped cloud_empty={} prior_frames={}",
+                     cloud.empty(), prior_map_frames_.size());
         return result;
       }
 
@@ -74,19 +85,54 @@ namespace dx_localization
       const double yaw_sign = config_server_.get<double>("scan_context/yaw_sign", -1.0);
 
       SCManager sc_manager;
-      pcl::PointCloud<SCPointType> scan = cloud;
+      pcl::PointCloud<pcl::PointXYZI>::Ptr leveled = alignRollPitchToWorld(cloud, config_server_, tf_buffer_, stamp);
+      if (!leveled)
+      {
+        DX_LOG_WARN("relocalization", "scan context leveling at stamp {:.6f} failed; retry with latest TF",
+                    stamp.toSec());
+        leveled = alignRollPitchToWorld(cloud, config_server_, tf_buffer_, ros::Time(0));
+      }
+      if (!leveled)
+      {
+        DX_LOG_WARN("relocalization", "scan context leveling failed; fallback to raw body cloud");
+      }
+      pcl::PointCloud<SCPointType> scan = leveled ? *leveled : cloud;
       Eigen::MatrixXd current_descriptor = sc_manager.makeScancontext(scan);
+      DX_LOG_DEBUG("relocalization", "scan context search prior_frames={} descriptor={}x{} top_k={} threshold={} yaw_sign={}",
+                   prior_map_frames_.size(), current_descriptor.rows(), current_descriptor.cols(),
+                   top_k, threshold, yaw_sign);
+      DX_LOG_DEBUG("relocalization", "scan context query min={:.4f} max={:.4f} mean={:.4f} nonzero={}",
+                   current_descriptor.minCoeff(), current_descriptor.maxCoeff(), current_descriptor.mean(),
+                   (current_descriptor.array() != 0.0).count());
 
+      std::size_t evaluated = 0;
+      std::size_t nonfinite = 0;
+      std::size_t empty_prior = 0;
+      double best_distance = std::numeric_limits<double>::infinity();
+      int best_index = -1;
       for (std::size_t i = 0; i < prior_map_frames_.size(); ++i)
       {
         if (prior_map_frames_[i].descriptor.size() == 0)
         {
+          ++empty_prior;
           continue;
         }
         Eigen::MatrixXd prior_descriptor = prior_map_frames_[i].descriptor;
         const std::pair<double, int> distance_yaw = sc_manager.distanceBtnScanContext(current_descriptor, prior_descriptor);
         const double distance = distance_yaw.first;
-        if (!std::isfinite(distance) || distance > threshold)
+        DX_LOG_INFO("relocalization","sc distance is {:.4f}",distance);
+        ++evaluated;
+        if (!std::isfinite(distance))
+        {
+          ++nonfinite;
+          continue;
+        }
+        if (distance < best_distance)
+        {
+          best_distance = distance;
+          best_index = static_cast<int>(i);
+        }
+        if (distance > threshold)
         {
           continue;
         }
@@ -104,6 +150,14 @@ namespace dx_localization
       if (result.size() > static_cast<std::size_t>(top_k))
       {
         result.resize(static_cast<std::size_t>(top_k));
+      }
+      DX_LOG_INFO("relocalization",
+                   "scan context candidates={} best_distance={:.4f} best_index={} evaluated={} nonfinite={} empty_prior={} threshold={}",
+                   result.size(), best_distance, best_index, evaluated, nonfinite, empty_prior, threshold);
+      for (std::size_t i = 0; i < result.size() && i < 3; ++i)
+      {
+        DX_LOG_INFO("relocalization", "candidate[{}] index={} distance={:.4f} yaw={:.4f}",
+                     i, result[i].index, result[i].distance, result[i].yaw);
       }
       return result;
     }
@@ -191,11 +245,36 @@ namespace dx_localization
         return false;
       }
 
-      const pcl::PointCloud<pcl::PointXYZI>::Ptr source = cropVehicleBody(merged, reference.timestamp, tf_buffer);
+      pcl::PointCloud<pcl::PointXYZI>::Ptr source = cropVehicleBody(merged, reference.timestamp, tf_buffer);
       if (!source)
       {
         ROS_WARN("Cropbox filtering failed");
         return false;
+      }
+
+      Eigen::Matrix4d level2body = Eigen::Matrix4d::Identity();
+      pcl::PointCloud<pcl::PointXYZI>::Ptr leveled_source =
+        alignRollPitchToWorld(*source, config_server_, tf_buffer_, reference.timestamp, true, &level2body);
+      if (!leveled_source)
+      {
+        DX_LOG_WARN("relocalization", "level TF at reference stamp {:.6f} unavailable; retry with latest TF",
+                    reference.timestamp.toSec());
+        leveled_source = alignRollPitchToWorld(*source, config_server_, tf_buffer_, ros::Time(0), true, &level2body);
+      }
+      if (!leveled_source)
+      {
+        DX_LOG_ERROR("relocalization", "failed to level source cloud for anchor registration");
+        return false;
+      }
+      source = leveled_source;
+
+      {
+        const Eigen::Matrix3d R_level = level2body.block<3, 3>(0, 0);
+        const double roll = std::atan2(R_level(2, 1), R_level(2, 2));
+        const double pitch = std::asin(std::clamp(-R_level(2, 0), -1.0, 1.0));
+        const double yaw = std::atan2(R_level(1, 0), R_level(0, 0));
+        DX_LOG_INFO("relocalization", "anchor level transform rpy(deg)=({:.2f},{:.2f},{:.2f}) stamp={:.6f}",
+                    roll * 180.0 / M_PI, pitch * 180.0 / M_PI, yaw * 180.0 / M_PI, reference.timestamp.toSec());
       }
 
       if (source->size() <= static_cast<std::size_t>(num_neighbors))
@@ -240,6 +319,7 @@ namespace dx_localization
         }
 
         small_gicp::RegistrationResult result;
+        Eigen::Isometry3d init = Eigen::Isometry3d::Identity();
         try
         {
           target_preprocessed = small_gicp::preprocess_points(toPointVector(prior.local_map), setting_.downsampling_resolution,
@@ -248,7 +328,6 @@ namespace dx_localization
           {
             continue;
           }
-          Eigen::Isometry3d init = Eigen::Isometry3d::Identity();
           if (std::isfinite(candidate.yaw))
           {
             init.linear() = Eigen::AngleAxisd(candidate.yaw, Eigen::Vector3d::UnitZ()).toRotationMatrix();
@@ -262,8 +341,30 @@ namespace dx_localization
           continue;
         }
 
+        if (regis_source_pub_ && regis_source_pub_.getNumSubscribers() > 0)
+        {
+          sensor_msgs::PointCloud2 message;
+          pcl::toROSMsg(*source, message);
+          message.header.stamp = ros::Time::now();
+          message.header.frame_id = config_server_.get<std::string>("ros/cloud_frame", "body");
+          regis_source_pub_.publish(message);
+        }
+        if (regis_target_pub_ && regis_target_pub_.getNumSubscribers() > 0)
+        {
+          const Eigen::Matrix4f body_from_target =
+            init.inverse().matrix().cast<float>();
+          pcl::PointCloud<pcl::PointXYZI>::Ptr target_in_body(new pcl::PointCloud<pcl::PointXYZI>());
+          pcl::transformPointCloud(prior.local_map, *target_in_body, body_from_target);
+          sensor_msgs::PointCloud2 message;
+          pcl::toROSMsg(*target_in_body, message);
+          message.header.stamp = ros::Time::now();
+          message.header.frame_id = config_server_.get<std::string>("ros/cloud_frame", "body");
+          regis_target_pub_.publish(message);
+        }
+
         if (!result.converged)
         {
+          DX_LOG_ERROR("relocalization","gicp not converged");
           continue;
         }
 
@@ -285,14 +386,18 @@ namespace dx_localization
         quality.condition = condition;
         quality.inlier_ratio = static_cast<double>(result.num_inliers) / static_cast<double>(source_preprocessed.first->size());
 
-        if (shouldReplaceAnchor(quality, best_quality, found, min_inlier_ratio, rmse_tolerance,
-                           eigenvalue_tolerance, condition_tolerance))
+        const bool selected = shouldReplaceAnchor(quality, best_quality, found, min_inlier_ratio, rmse_tolerance,
+                                                  eigenvalue_tolerance, condition_tolerance);
+        if (selected)
         {
           found = true;
           best_quality = quality;
           anchor_index = index;
-          anchor_pose = (prior.pose * result.T_target_source).matrix();
-          anchor_covariance = toTranslationFirstCovariance(covariance);
+
+          const Eigen::Matrix4d anchor_leveled = (prior.pose * result.T_target_source).matrix();
+          anchor_pose = anchor_leveled * level2body;
+          anchor_covariance = rotateCovarianceToBodyFrame(
+            toTranslationFirstCovariance(covariance), level2body.block<3, 3>(0, 0));
         }
       }
 
@@ -302,43 +407,73 @@ namespace dx_localization
         return false;
       }
 
-      return anchor_pose.allFinite();
+      if (!anchor_pose.allFinite())
+      {
+        return false;
+      }
+      DX_LOG_INFO("relocalization","regis prior success");
+      return true;
     }
 
     /**@brief 运行时局部配准：当前关键帧点云与目标子图
      *@param source_cloud 当前关键帧点云（当前 sensor 系）
-     *@param target_cloud 目标子图（中心关键帧 sensor 系）
-     *@param initial_guess T_target_source 初值
-     *@param relative_pose 输出 T_target_source
-     *@param covariance 输出 6x6 协方差（平移在前）
+     *@param initial_pose 初始位姿
+     *@param measurement 配准得到的位姿
+     *@param sqrt_information 位姿残差的加权矩阵
      *@param quality 输出配准质量（内点率/RMSE/可观性）
      *@return 配准成功时为 true
      * **/
     bool regisLocal(const pcl::PointCloud<pcl::PointXYZI>::ConstPtr& source_cloud,
-                    const pcl::PointCloud<pcl::PointXYZI>::ConstPtr& target_cloud,
-                    const Eigen::Matrix4d& initial_guess,
-                    Eigen::Matrix4d& relative_pose,
-                    Eigen::Matrix<double, 6, 6>& covariance,
+                    const Eigen::Matrix4d& initial_pose,
+                    Eigen::Matrix4d& measurement,
+                    Eigen::MatrixXd& sqrt_information,
                     RegistrationQuality& quality)
     {
-      relative_pose = Eigen::Matrix4d::Identity();
-      covariance.setZero();
+      measurement = Eigen::Matrix4d::Identity();
+      sqrt_information.resize(0, 6);
       quality = RegistrationQuality();
-      if (!initialized_ || !source_cloud || source_cloud->empty() ||
-          !target_cloud || target_cloud->empty() || !initial_guess.allFinite())
+      if (!initialized_ || !source_cloud || source_cloud->empty() || !initial_pose.allFinite() ||
+          prior_map_frames_.empty())
       {
         return false;
       }
 
-      const int num_neighbors = config_server_.get<int>("gicp/num_neighbors", 20);
+      const Eigen::Vector3d position = initial_pose.block<3, 1>(0, 3);
+      int nearest_index = -1;
+      double best_distance = std::numeric_limits<double>::infinity();
+      for (std::size_t i = 0; i < prior_map_frames_.size(); ++i)
+      {
+        const PriorMapFrame& frame = prior_map_frames_[i];
+        if (frame.local_map.empty())
+        {
+          continue;
+        }
+        const double distance = (frame.pose.translation() - position).squaredNorm();
+        if (distance < best_distance)
+        {
+          best_distance = distance;
+          nearest_index = static_cast<int>(i);
+        }
+      }
+      if (nearest_index < 0)
+      {
+        return false;
+      }
+      const PriorMapFrame& prior = prior_map_frames_[nearest_index];
+
+      const int num_neighbors = config_server_.get<int>("gicp/num_neighbors", 15);
       const double min_inlier_ratio = config_server_.get<double>("gicp/min_inlier_ratio", 0.5);
+      const double min_eigenvalue = config_server_.get<double>("gicp/min_eigenvalue", 1.0e-6);
+      const double max_condition = config_server_.get<double>("gicp/max_condition", 1.0e8);
+      const double scan2map_weight = config_server_.get<double>("gicp/scan2map_weight", 20.0);
+      const double max_rmse = config_server_.get<double>("gicp/max_rmse", 0.2);
 
       try
       {
         const auto source_preprocessed = small_gicp::preprocess_points(
           toPointVector(*source_cloud), setting_.downsampling_resolution, num_neighbors, setting_.num_threads);
         const auto target_preprocessed = small_gicp::preprocess_points(
-          toPointVector(*target_cloud), setting_.downsampling_resolution, num_neighbors, setting_.num_threads);
+          toPointVector(prior.local_map), setting_.downsampling_resolution, num_neighbors, setting_.num_threads);
         if (!source_preprocessed.first || !target_preprocessed.first ||
             source_preprocessed.first->size() <= static_cast<std::size_t>(num_neighbors) ||
             target_preprocessed.first->size() <= static_cast<std::size_t>(num_neighbors))
@@ -347,11 +482,12 @@ namespace dx_localization
         }
 
         Eigen::Isometry3d init = Eigen::Isometry3d::Identity();
-        init.matrix() = initial_guess;
+        init.matrix() = prior.pose.inverse().matrix() * initial_pose;
         const small_gicp::RegistrationResult result = small_gicp::align(
           *target_preprocessed.first, *source_preprocessed.first, *target_preprocessed.second, init, setting_);
         if (!result.converged)
         {
+          DX_LOG_ERROR("regisLocal", "regis local not converged !!!");
           return false;
         }
 
@@ -359,25 +495,71 @@ namespace dx_localization
           static_cast<double>(result.num_inliers) / static_cast<double>(source_preprocessed.first->size());
         if (inlier_ratio < min_inlier_ratio)
         {
+          DX_LOG_WARN("relocalization", "regis local rejected: inlier_ratio={:.4f} min_inlier_ratio={:.4f}", inlier_ratio, min_inlier_ratio);
           return false;
         }
 
-        Eigen::Matrix<double, 6, 6> rotation_first_covariance;
-        double min_eigenvalue = 0.0;
-        double condition = 0.0;
-        if (!validateAnchorObservability(result, rotation_first_covariance, min_eigenvalue, condition))
+        measurement = (prior.pose * result.T_target_source).matrix();
+        if (!measurement.allFinite())
         {
           return false;
         }
 
-        relative_pose = result.T_target_source.matrix();
-        covariance = toTranslationFirstCovariance(rotation_first_covariance);
+        const double rmse = calculateGeometricRmse(result, *source_preprocessed.first, *target_preprocessed.second);
 
-        quality.ok = relative_pose.allFinite();
+        if (!std::isfinite(rmse) || rmse > max_rmse)
+        {
+          DX_LOG_WARN("relocalization", "regis local rejected: rmse={:.4f} max_rmse={:.4f}", rmse, max_rmse);
+          return false;
+        }
+
+        const Eigen::Matrix<double, 6, 6> information = 0.5 * (result.H + result.H.transpose());
+        Eigen::SelfAdjointEigenSolver<Eigen::Matrix<double, 6, 6>> solver(information);
+        if (solver.info() != Eigen::Success)
+        {
+          return false;
+        }
+
+        const double max_eigenvalue = solver.eigenvalues().maxCoeff();
+        const double observed_min_eigenvalue = solver.eigenvalues().minCoeff();
+        if (max_eigenvalue <= 0.0)
+        {
+          return false;
+        }
+        const double threshold = std::max(min_eigenvalue, max_eigenvalue / max_condition);
+        std::vector<int> observable;
+        observable.reserve(6);
+        for (int i = 0; i < 6; ++i)
+        {
+          if (solver.eigenvalues()(i) > threshold)
+          {
+            observable.push_back(i);
+          }
+        }
+        if (observable.empty())
+        {
+          return false;
+        }
+
+        sqrt_information.resize(static_cast<Eigen::Index>(observable.size()), 6);
+        for (std::size_t row = 0; row < observable.size(); ++row)
+        {
+          const int i = observable[row];
+          sqrt_information.row(static_cast<Eigen::Index>(row)) =
+            scan2map_weight * std::sqrt(solver.eigenvalues()(i) / max_eigenvalue) * solver.eigenvectors().col(i).transpose();
+        }
+
+        quality.ok = true;
         quality.inlier_ratio = inlier_ratio;
-        quality.rmse = calculateGeometricRmse(result, *source_preprocessed.first, *target_preprocessed.second);
-        quality.min_eigenvalue = min_eigenvalue;
-        quality.condition = condition;
+        quality.rmse = rmse;
+        quality.min_eigenvalue = observed_min_eigenvalue;
+        quality.condition = observed_min_eigenvalue > 0.0
+                              ? max_eigenvalue / observed_min_eigenvalue
+                              : std::numeric_limits<double>::infinity();
+        DX_LOG_INFO("registration",
+                    "ok: {} ; inlier_ratio: {:.3f} ; rmse: {:.3f} ; min_eigenvalue: {:.3e} ; condition: {:.3e}",
+                    quality.ok, quality.inlier_ratio, quality.rmse, quality.min_eigenvalue, quality.condition);
+        DX_LOG_INFO("registration", "regis local success");
         return quality.ok;
       }
       catch (const std::exception& ex)
@@ -505,6 +687,9 @@ namespace dx_localization
       const double max_eigenvalue = solver.eigenvalues().maxCoeff();
       const double min_threshold = config_server_.get<double>("gicp/min_eigenvalue", 1.0e-6);
       const double max_condition = config_server_.get<double>("gicp/max_condition", 1.0e8);
+      const double condition = min_eigenvalue > 0.0
+                                 ? max_eigenvalue / min_eigenvalue
+                                 : std::numeric_limits<double>::infinity();
 
       if (!std::isfinite(min_eigenvalue) || !std::isfinite(max_eigenvalue) || min_eigenvalue <= min_threshold)
       {
@@ -550,6 +735,17 @@ namespace dx_localization
         }
       }
       return converted;
+    }
+
+    static Eigen::Matrix<double, 6, 6> rotateCovarianceToBodyFrame(
+      const Eigen::Matrix<double, 6, 6>& covariance_level, const Eigen::Matrix3d& R_level_body)
+    {
+      const Eigen::Matrix3d R_body_level = R_level_body.transpose();
+      Eigen::Matrix<double, 6, 6> transform = Eigen::Matrix<double, 6, 6>::Zero();
+      transform.block<3, 3>(0, 0) = R_body_level;
+      transform.block<3, 3>(3, 3) = R_body_level;
+      const Eigen::Matrix<double, 6, 6> rotated = transform * covariance_level * transform.transpose();
+      return 0.5 * (rotated + rotated.transpose());
     }
 
     static bool poseToIsometry(const geometry_msgs::Pose& pose, Eigen::Isometry3d& isometry)
@@ -657,6 +853,9 @@ namespace dx_localization
 
     std::vector<PriorMapFrame>& prior_map_frames_;
     ConfigServer& config_server_;
+    const tf2_ros::Buffer& tf_buffer_;
+    ros::Publisher regis_source_pub_;
+    ros::Publisher regis_target_pub_;
     small_gicp::RegistrationSetting setting_;
     bool initialized_ = false;
   };

@@ -3,6 +3,7 @@ project(dx_localization)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+add_definitions(-DSPDLOG_ACTIVE_LEVEL=SPDLOG_LEVEL_TRACE)
 
 ## Compile as C++11, supported in ROS Kinetic and newer
 # add_compile_options(-std=c++11)
@@ -32,6 +33,7 @@ find_package(Eigen3 REQUIRED)
 find_package(GTSAM REQUIRED)
 find_package(nlohmann_json REQUIRED)
 find_package(small_gicp REQUIRED)
+find_package(spdlog REQUIRED)
 find_package(Threads REQUIRED)
 
 
@@ -176,6 +178,7 @@ include_directories(
    nlohmann_json::nlohmann_json
    small_gicp::small_gicp
    gtsam
+   spdlog::spdlog
    Threads::Threads
  )
 

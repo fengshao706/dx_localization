@@ -5,7 +5,7 @@
     "cloud_registered_body_topic": "/cloud_registered_body",
     "uwb_position_topic": "/new_behavior_tree_across_hole/uwb_position",
     "globalmap_frame": "map",
-    "odom_frame": "odom",
+    "odom_frame": "camera_init",
     "base_frame": "base_link",
     "cloud_frame": "body"
   },
@@ -18,8 +18,9 @@
     "enable": true,
     "db_path": "/home/wjr/rm/jelly_ws/src/rm_sentry/localization/dx_localization/local_map/scancontext_db.bin",
     "search_radius": 2.0,
-    "top_k": 5,
-    "dist_threshold": 0.5,
+    "tf_timeout": 0.1,
+    "top_k": 9,
+    "dist_threshold": 0.08,
     "yaw_sign": -1,
     "prior_max_age": 0.5
   },
@@ -36,6 +37,7 @@
   },
   "gicp": {
     "enable": true,
+    "regis_freq": 1,
     "frame_num": 5,
     "downsampling_resolution": 0.2,
     "max_correspondence_distance": 1.0,
@@ -44,8 +46,10 @@
     "rotation_eps": 0.0017,
     "translation_eps": 0.001,
     "verbose": false,
-    "num_neighbors": 20,
-    "min_inlier_ratio": 0.5,
+    "num_neighbors": 15,
+    "min_inlier_ratio": 0.8,
+    "max_rmse": 0.4,
+    "scan2map_weight": 10.0,
     "tf_timeout": 0.1,
     "min_eigenvalue": 1e-6,
     "max_condition": 1e8,
@@ -65,29 +69,29 @@
     "max_z": 1.8
   },
   "key_frame": {
-    "min_adjacent_frame_time_interval": 0.5,
-    "max_adjacent_frame_time_interval": 3.0,
-    "distance_threshold": 1.0,
-    "rotation_threshold": 0.3
+    "min_adjacent_frame_time_interval": 0.1,
+    "max_adjacent_frame_time_interval": 0.2,
+    "distance_threshold": 0.1,
+    "rotation_threshold": 0.05
   },
   "localization": {
     "frontend_queue_capacity": 2,
     "registration_queue_capacity": 8,
-    "submap_count": 5,
-    "submap_radius": 10.0,
+    "submap_count": 4,
+    "submap_radius": 3.0,
     "max_keyframes": 0
   },
   "state_machine": {
     "timer_hz": 10.0,
     "accept_translation": 0.5,
     "accept_rotation": 0.2,
-    "max_speed": 3.0,
-    "max_angular_speed": 2.0,
+    "max_speed": 8.0,
+    "max_angular_speed": 25.0,
     "frontend_timeout": 0.5,
-    "conflicts_to_degraded": 1,
-    "conflicts_to_suspect": 3,
-    "registration_failures_to_suspect": 3,
-    "lost_after_failures": 3,
+    "conflicts_to_degraded": 5,
+    "conflicts_to_suspect": 10,
+    "registration_failures_to_suspect": 10,
+    "lost_after_failures": 12,
     "recovery_backoff": 1.0,
     "recovery_backoff_max": 10.0
   },
@@ -97,6 +101,45 @@
     "odom_frame": "camera_init",
     "use_odom_prediction": true,
     "max_prediction_gap": 1.0
+  },
+  "logging": {
+    "enable": true,
+    "level": "off",
+    "timezone": "Asia/Shanghai",
+    "pattern": "[%Y-%m-%d %H:%M:%S.%e] [%l] [t=%t] [%n] %v",
+    "console": {
+      "enable": true,
+      "level": "info",
+      "color": true
+    },
+    "file": {
+      "enable": true,
+      "unique_per_run": true,
+      "path": "/home/wjr/rm/jelly_ws/src/rm_sentry/localization/dx_localization/log/.log",
+      "level": "debug",
+      "max_size_mb": 50,
+      "max_files": 5
+    },
+    "async": {
+      "enable": true,
+      "queue_size": 8192,
+      "thread_count": 1,
+      "flush_interval_ms": 1000,
+      "overflow": "overrun_oldest"
+    },
+    "throttle_ms": 200,
+    "modules": {
+      "nodelet": "debug",
+      "init": "debug",
+      "frontend": "debug",
+      "manager": "debug",
+      "state": "debug",
+      "registration": "debug",
+      "relocalization": "debug",
+      "graph": "debug",
+      "keyframe": "debug",
+      "publish": "debug"
+    }
   },
   "common": {
     "queue_size": 10,

@@ -6,6 +6,7 @@
 #define DX_LOCALIZATION_LOCALIZATION_MANAGER_HPP
 #include <ros/ros.h>
 #include <nav_msgs/Odometry.h>
+#include <geometry_msgs/PoseStamped.h>
 #include <pcl/point_cloud.h>
 #include <algorithm>
 #include <atomic>
@@ -38,6 +39,29 @@
 
 namespace dx_localization
 {
+  template <typename T_Snapshot>
+  class SnapshotManager
+  {
+  public:
+    template <typename Func>
+    auto read(Func&& func) const
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      return std::forward<Func>(func)(snapshot_);
+    }
+
+    template <typename Func>
+    auto write(Func&& func)
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      return std::forward<Func>(func)(snapshot_);
+    }
+
+  private:
+    mutable std::mutex mutex_;
+    T_Snapshot snapshot_;
+  };
+
   class FrontendFramesManager
   {
   public:
@@ -177,6 +201,8 @@ namespace dx_localization
       return tryAppendLocked(frame, epoch);
     }
 
+    /**@brief 锁内重置缓存前端帧，里程计帧，最新前端帧，并增加代次以及给restart_after_赋值
+     * **/
     void reset(const ros::Time& restart_after)
     {
       std::lock_guard<std::mutex> lock(mutex_);
@@ -193,9 +219,9 @@ namespace dx_localization
       return epoch_;
     }
 
-    /**@brief 从缓存的前端帧里捕获最新的一系列帧打包成快照返回
+    /**@brief 从缓存的前端帧里捕获最近的一系列前端帧返回
      * **/
-    std::optional<TrackingSourceSnapshot> captureLatest(const int runtime_key_frame_index)
+    std::optional<std::vector<FrontendFrame>> captureLatest()
     {
       std::lock_guard<std::mutex> lock(mutex_);
       if (frontend_frames_.empty())
@@ -205,12 +231,8 @@ namespace dx_localization
       const std::size_t frame_limit = static_cast<std::size_t>(std::max(1, config_server_.get<int>("frontend/tracking_frame", 5)));
       const std::size_t count = std::min(frame_limit, frontend_frames_.size());
 
-      TrackingSourceSnapshot snapshot;
-      snapshot.runtime_key_frame_index = runtime_key_frame_index;
-      snapshot.reference = frontend_frames_.back();
-      snapshot.source_frames.assign(frontend_frames_.end() - static_cast<std::ptrdiff_t>(count),
-                                    frontend_frames_.end());
-      return snapshot;
+      return std::vector<FrontendFrame>(frontend_frames_.end() - static_cast<std::ptrdiff_t>(count),
+                                        frontend_frames_.end());
     }
 
   private:
@@ -392,13 +414,32 @@ namespace dx_localization
 
   class LocalizationManager
   {
+    struct RegistrationRequest
+    {
+      int key = -1;
+      std::uint64_t generation = 0;
+    };
+
+    enum class RegistrationOutcomeType
+    {
+      Failed,
+      Consistent,
+      Conflict,
+    };
+
+    struct RegistrationOutcome
+    {
+      std::uint64_t generation = 0;
+      RegistrationOutcomeType type = RegistrationOutcomeType::Failed;
+    };
+
   public:
     LocalizationManager(ros::NodeHandle& nh, ConfigServer& config_server,
                         std::vector<PriorMapFrame>& prior_map_frames,
                         const tf2_ros::Buffer& tf_buffer)
       : frames_(nh, config_server),
         key_frame_map_(config_server),
-        regis_factor_(prior_map_frames, config_server),
+        regis_factor_(prior_map_frames, config_server, tf_buffer),
         config_server_(config_server),
         tf_buffer_(tf_buffer),
         frontend_queue_(static_cast<std::size_t>(std::max(1, config_server.get<int>("localization/frontend_queue_capacity", 2)))),
@@ -430,6 +471,10 @@ namespace dx_localization
       }
       odom_pub_ = nh.advertise<nav_msgs::Odometry>(
         config_server.get<std::string>("publisher/odometry_topic", "/localization/odometry"), queue_size);
+      optimized_pose_pub_ = nh.advertise<geometry_msgs::PoseStamped>(
+        "/localization/optimized_pose", queue_size);
+
+      regis_freq_ = config_server_.get<int>("gicp/regis_freq",1);
 
       regis_factor_.initialize();
       graph_manager_.setChangeCallback([this]() { markOptimizationDirty(); });
@@ -468,6 +513,68 @@ namespace dx_localization
     GraphManager graph_manager_;
 
   private:
+    /**@brief 复制当前定位状态快照
+     * **/
+    LocalizationState stateSnapshot() const
+    {
+      std::lock_guard<std::mutex> lock(state_mutex_);
+      return state_;
+    }
+
+    /**@brief 读取当前定位状态
+     * **/
+    LocalizationStatus statusSnapshot() const
+    {
+      std::lock_guard<std::mutex> lock(state_mutex_);
+      return state_.status;
+    }
+
+    bool tryMarkRelocalizationRequested()
+    {
+      std::lock_guard<std::mutex> lock(frontend_state_mutex_);
+      if (frontend_session_state_.relocalization_requested)
+      {
+        return false;
+      }
+      frontend_session_state_.relocalization_requested = true;
+      return true;
+    }
+
+    void setRelocalizationRequested(const bool requested)
+    {
+      std::lock_guard<std::mutex> lock(frontend_state_mutex_);
+      frontend_session_state_.relocalization_requested = requested;
+    }
+
+    void clearRelocalizationResult()
+    {
+      std::lock_guard<std::mutex> lock(frontend_state_mutex_);
+      frontend_session_state_.relocalization_done = false;
+      frontend_session_state_.relocalization_success = false;
+    }
+
+    /**@brief 记录重定位状态，将重定位状态写入frontend_session_snapshot_中
+     *@param success 重定位是否成功
+     * **/
+    void recordRelocalizationResult(const bool success)
+    {
+      frontend_session_snapshot_.write([success](FrontendSessionSnapshot& snapshot)
+      {
+        snapshot.relocalization_success = success;
+        snapshot.relocalization_done = true;
+        snapshot.relocalization_requested = false;
+      });
+    }
+
+    std::pair<bool, bool> consumeRelocalizationResult()
+    {
+      std::lock_guard<std::mutex> lock(frontend_state_mutex_);
+      const std::pair<bool, bool> result{frontend_session_state_.relocalization_done,
+                                        frontend_session_state_.relocalization_success};
+      frontend_session_state_.relocalization_done = false;
+      return result;
+    }
+
     /**@brief 将收到的里程计消息给到前端模块
      * **/
     void onOdometry(const nav_msgs::OdometryConstPtr& msg)
@@ -484,7 +591,7 @@ namespace dx_localization
       auto frame = frames_.submitCloud(msg->header.stamp, cloud, sync_tolerance_);
       if (frame)
       {
-        last_frame_time_.store(frame->timestamp.toSec());
+        last_frame_time_.store(ros::Time::now().toSec());
         frontend_queue_.push(std::move(*frame));
       }
     }
@@ -508,15 +615,14 @@ namespace dx_localization
      * **/
     std::optional<Eigen::Matrix4d> computeOutputPose() const
     {
-      const LocalizationStatus status = status_.load();
-      if (status == LocalizationStatus::Initializing)
+      const LocalizationState state = stateSnapshot();
+      if (state.status == LocalizationStatus::Initializing)
       {
         return std::nullopt;
       }
-      if (status == LocalizationStatus::Suspect || status == LocalizationStatus::Lost)
+      if (state.status == LocalizationStatus::Suspect || state.status == LocalizationStatus::Lost)
       {
-        std::lock_guard<std::mutex> lock(state_mutex_);
-        return trusted_pose_;
+        return state.trusted_pose;
       }
 
       Keyframe latest;
@@ -596,27 +702,37 @@ namespace dx_localization
     void frontendLoop()
     {
       FrontendFrame frame; //最早入队的帧
+      FrontendSessionSnapshot frontend_session_snapshot;
+      frontend_session_snapshot_.read([&frontend_session_snapshot](const FrontendSessionSnapshot& s)
+      {
+        return frontend_session_snapshot = s;
+      });
       while (!stopping_ && frontend_queue_.pop(frame))
       {
-        if (frontend_suspended_.load())
+        if (frontend_session_snapshot.status != FrontendLifecycleStatus::Active)
         {
           continue;
         }
-        const std::uint64_t generation = generation_.load();
+        const std::uint64_t generation = frontend_session_snapshot.generation;
         if (frame.epoch != frames_.currentEpoch() || !key_frame_map_.shouldCreateKeyframe(frame)) //从缓冲区里面获取最旧的帧，判断其代次与当前队列的代次是否相同，以及是否需要建关键帧，不需要就跳过
         {
+          DX_LOG_INFO("frontend","can not create key frame");
           continue;
         }
 
         std::lock_guard<std::mutex> lock(backend_mutex_);
-        if (generation_.load() != generation || frame.epoch != frames_.currentEpoch())
+        frontend_session_snapshot_.read([&frontend_session_snapshot](const FrontendSessionSnapshot& s)
+        {
+          return frontend_session_snapshot = s;
+        });
+        if (frontend_session_snapshot.generation == generation || frame.epoch != frames_.currentEpoch())
         {
           continue;
         }
 
         Keyframe previous; //之前的最新关键帧
         const bool has_previous = key_frame_map_.getLatest(&previous);
-        const int key = key_frame_map_.insert(frame);
+        const int key = key_frame_map_.insert(frame); //插入当前的关键帧
         if (key < 0)
         {
           continue;
@@ -625,7 +741,8 @@ namespace dx_localization
         Keyframe current; //当前的最新关键帧
         if (has_previous && key_frame_map_.get(key, &current))
         {
-          const Eigen::Matrix4d relative = previous.odom_pose.inverse() * current.odom_pose;
+          const Eigen::Matrix4d relative = previous.odom_pose.inverse() * current.odom_pose; //pre_body2init * init2cur_body
+          DX_LOG_INFO("frontend","add odometry factor");
           graph_manager_.addOdometryFactor(previous.index, key, relative, odometryCovariance(), current.timestamp);
 
           const double dt = current.timestamp - previous.timestamp;
@@ -635,7 +752,7 @@ namespace dx_localization
             angular_speed_.store(std::abs(Eigen::AngleAxisd(relative.block<3, 3>(0, 0)).angle()) / dt);
           }
         }
-        last_frame_time_.store(frame.timestamp.toSec());
+        last_frame_time_.store(ros::Time::now().toSec());
 
         const int max_keyframes = config_server_.get<int>("localization/max_keyframes", 0);
         if (max_keyframes > 0)
@@ -643,7 +760,7 @@ namespace dx_localization
           key_frame_map_.retainLatest(static_cast<std::size_t>(max_keyframes));
         }
 
-        registration_queue_.push(key);
+        registration_queue_.push(RegistrationRequest{key, generation});
       }
     }
 
@@ -651,15 +768,37 @@ namespace dx_localization
      * **/
     void registrationLoop()
     {
-      int key = -1; //最早入队的key
-      while (!stopping_ && registration_queue_.pop(key))
+      if (ros::Time::now() - last_regis_time_ < ros::Duration(1.0 / regis_freq_)) //限制配准频率
       {
-        const std::uint64_t generation = generation_.load();
-
-        Keyframe current; //要配准的当前帧
-        if (!key_frame_map_.get(key, &current) || !current.cloud)
+        return;
+      }
+      last_regis_time_ = ros::Time::now();
+      RegistrationRequest request;
+      while (!stopping_ && registration_queue_.pop(request))
+      {
+        const int key = request.key;
+        const std::uint64_t generation = request.generation;
+        FrontendSessionSnapshot frontend_session_snapshot;
+        frontend_session_snapshot_.read([&frontend_session_snapshot](const FrontendSessionSnapshot &s)
+        {
+          return frontend_session_snapshot = s;
+        });
+        if (frontend_session_snapshot.generation != generation)
         {
           continue;
+        }
+
+        Keyframe current;
+        {
+          std::lock_guard<std::mutex> backend_lock(backend_mutex_);
+          frontend_session_snapshot_.read([&frontend_session_snapshot](const FrontendSessionSnapshot& s)
+          {
+            return frontend_session_snapshot = s;
+          });
+          if (generation != frontend_session_snapshot.generation || !key_frame_map_.get(key, &current) || !current.cloud)
+          {
+            continue;
+          }
         }
         const auto source_cloud = current.cloud.load();
         if (!source_cloud || source_cloud->empty())
@@ -667,81 +806,65 @@ namespace dx_localization
           continue;
         }
 
-        const int submap_count = std::max(1, config_server_.get<int>("localization/submap_count", 5));
-        const double submap_radius = config_server_.get<double>("localization/submap_radius", 10.0);
-        const Eigen::Vector3d position = current.optimized_pose.block<3, 1>(0, 3);
-        const std::vector<int> neighbors = key_frame_map_.nearestKeyframeIndices(
-          position, static_cast<std::size_t>(submap_count + 1), submap_radius);
-
-        int center_key = -1; //距离自身最近的目标子图的key
-        for (const int neighbor : neighbors)
-        {
-          if (neighbor != key)
-          {
-            center_key = neighbor;
-            break;
-          }
-        }
-        if (center_key < 0)
-        {
-          continue;
-        }
-
-        Keyframe center; //最近的子图key所对应关键帧
-        if (!key_frame_map_.get(center_key, &center)) //获取最近的子图key所对应关键帧
-        {
-          continue;
-        }
-
-        const auto target_cloud = key_frame_map_.buildSpatialSubmap(
-          center_key, static_cast<std::size_t>(submap_count), submap_radius, key); //大点云
-        if (!target_cloud || target_cloud->empty())
-        {
-          continue;
-        }
-
-        const Eigen::Matrix4d initial_guess = center.optimized_pose.inverse() * current.optimized_pose;
-        Eigen::Matrix4d relative_pose;
-        Eigen::Matrix<double, 6, 6> covariance;
+        Eigen::Matrix4d measurement;
+        Eigen::MatrixXd sqrt_information;
         RegistrationQuality quality;
-        if (!regis_factor_.regisLocal(source_cloud, target_cloud, initial_guess, relative_pose, covariance, quality))
+        if (!regis_factor_.regisLocal(source_cloud, current.optimized_pose,
+                                      measurement, sqrt_information, quality))
         {
-          registration_ok_.store(false);
+          std::lock_guard<std::mutex> backend_lock(backend_mutex_);
+          frontend_session_snapshot_.read([&frontend_session_snapshot](const FrontendSessionSnapshot& s)
+          {
+            return frontend_session_snapshot = s;
+          });
+          if (generation != frontend_session_snapshot.generation)
+          {
+            continue;
+          }
           registration_fail_streak_.fetch_add(1);
-          consistency_translation_.store(std::numeric_limits<double>::infinity());
-          consistency_rotation_.store(std::numeric_limits<double>::infinity());
+          std::lock_guard<std::mutex> outcome_lock(registration_outcomes_mutex_);
+          registration_outcomes_.push_back(RegistrationOutcome{generation, RegistrationOutcomeType::Failed});
           continue;
         }
 
-        registration_ok_.store(true);
-        registration_fail_streak_.store(0);
-        registration_inlier_.store(quality.inlier_ratio);
+        std::lock_guard<std::mutex> backend_lock(backend_mutex_);
+        frontend_session_snapshot_.read([&frontend_session_snapshot](const FrontendSessionSnapshot& s)
+          {
+            return frontend_session_snapshot = s;
+          });
+        if (generation != frontend_session_snapshot.generation)
+        {
+          continue;
+        }
 
-        const Eigen::Matrix4d measured = center.optimized_pose * relative_pose;
-        const Eigen::Matrix4d residual = current.optimized_pose.inverse() * measured;
+        Keyframe current_now;
+        const Eigen::Matrix4d current_pose =
+          key_frame_map_.get(key, &current_now) ? current_now.optimized_pose : current.optimized_pose;
+        const Eigen::Matrix4d residual = current_pose.inverse() * measurement;
         const double translation_residual = residual.block<3, 1>(0, 3).norm();
         const double rotation_residual = std::abs(Eigen::AngleAxisd(residual.block<3, 3>(0, 0)).angle());
-        consistency_translation_.store(translation_residual);
-        consistency_rotation_.store(rotation_residual);
-
         const double accept_translation = config_server_.get<double>("state_machine/accept_translation", 0.5);
         const double accept_rotation = config_server_.get<double>("state_machine/accept_rotation", 0.2);
         const bool consistent = translation_residual <= accept_translation && rotation_residual <= accept_rotation;
-        correction_accepted_.store(consistent);
 
-        const LocalizationStatus status = status_.load();
+        registration_fail_streak_.store(0);
+        {
+          std::lock_guard<std::mutex> outcome_lock(registration_outcomes_mutex_);
+          registration_outcomes_.push_back(RegistrationOutcome{
+            generation, consistent ? RegistrationOutcomeType::Consistent : RegistrationOutcomeType::Conflict});
+        }
+
+        const LocalizationStatus status = statusSnapshot();
         const bool allow_correction = consistent &&
                                       (status == LocalizationStatus::Normal ||
                                        status == LocalizationStatus::ObsDegraded);
-
-        std::lock_guard<std::mutex> lock(backend_mutex_);
-        if (generation_.load() != generation)
-        {
-          continue;
-        }
         if (allow_correction)
         {
-          graph_manager_.addRegistrationFactor(center_key, key, relative_pose, covariance, current.timestamp);
+          DX_LOG_INFO("registration","add registration factor");
+          if (!graph_manager_.addRegisFactor(key, measurement, sqrt_information, current.timestamp))
+          {
+            DX_LOG_ERROR("registration", "add registration factor failed");
+          }
         }
       }
     }
@@ -753,63 +876,85 @@ namespace dx_localization
       RecoveryRequest request;
       while (!stopping_ && relocalization_queue_.pop(request))
       {
-        std::uint64_t generation = generation_.load();
+        FrontendSessionSnapshot frontend_session_snapshot;
+        frontend_session_snapshot_.read([&frontend_session_snapshot](const FrontendSessionSnapshot &s)
+        {
+          return frontend_session_snapshot = s;
+        });
+        std::uint64_t generation = frontend_session_snapshot.generation;
         const bool hard_reset = request.reset_frontend && !reset_service_.empty() &&
                                 reset_client_.waitForExistence(ros::Duration(0.2));
         if (request.reset_frontend && !hard_reset)
         {
-          ROS_WARN("frontend reset service %s is unavailable, fallback to soft reset", reset_service_.c_str());
+          DX_LOG_ERROR("relocalization","frontend reset service %s is unavailable, fallback to soft reset", reset_service_.c_str());
         }
 
-        std::optional<TrackingSourceSnapshot> snapshot;
+        std::optional<std::vector<FrontendFrame>> tracking_source_frames;
         if (hard_reset)
         {
           {
             std::lock_guard<std::mutex> lock(backend_mutex_);
-            ++generation_;
-            frontend_suspended_.store(true);
+            generation = frontend_session_snapshot_.write(
+              [](FrontendSessionSnapshot& s)
+              {
+                return ++s.generation;
+              });
+
             graph_manager_.reset();
             key_frame_map_.clear();
             frontend_queue_.clear();
             registration_queue_.clear();
           }
-          generation = generation_.load();
 
           std_srvs::Trigger trigger;
           if (!reset_client_.call(trigger) || !trigger.response.success)
           {
-            ROS_ERROR("failed to reset frontend via service %s", reset_service_.c_str());
+            DX_LOG_ERROR("relocalization","failed to reset frontend via service {:s}", reset_service_.c_str());
             recordRelocalizationResult(false);
             continue;
           }
-          frontend_reset_applied_.store(true);
+          frontend_session_snapshot_.write([](FrontendSessionSnapshot& s)
+          {
+            s.reset_applied = true;
+            s.status = FrontendLifecycleStatus::AwaitingFreshFrames;
+          });
+
           {
             std::lock_guard<std::mutex> lock(backend_mutex_);
             frames_.reset(ros::Time::now());
             frontend_queue_.clear();
           }
 
-          snapshot = waitForFreshSnapshot(generation);
-          if (!snapshot)
+          tracking_source_frames = waitForFreshSnapshot(generation); //前端跟踪源帧
+          if (!tracking_source_frames) //没有前端帧时记录重定位失败
           {
             recordRelocalizationResult(false);
             continue;
           }
-          frontend_reset_done_.store(true);
+          frontend_session_snapshot_.write([](FrontendSessionSnapshot &s)
+          {
+            s.status = FrontendLifecycleStatus::FreshFramesReady;
+          }); //已有前端帧的情况，判定为硬重置成功
         }
-        else
+        else //无需硬重置的情况
         {
-          snapshot = frames_.captureLatest(0);
+          tracking_source_frames = frames_.captureLatest();
         }
 
-        if (!snapshot || snapshot->source_frames.empty() ||
-            !snapshot->reference.cloud_ptr || snapshot->reference.cloud_ptr->empty())
+        if (!tracking_source_frames || tracking_source_frames->empty())
+        {
+          recordRelocalizationResult(false);
+          continue;
+        }
+        const FrontendFrame& reference = tracking_source_frames->back(); //最新的前端帧
+        if (!reference.cloud_ptr || reference.cloud_ptr->empty())
         {
           recordRelocalizationResult(false);
           continue;
         }
 
-        const std::vector<ScanContextCandidate> candidates = regis_factor_.searchCandidates(*snapshot->reference.cloud_ptr);
+        const std::vector<ScanContextCandidate> candidates =
+          regis_factor_.searchCandidates(*reference.cloud_ptr, reference.timestamp);
         if (candidates.empty())
         {
           recordRelocalizationResult(false);
@@ -819,30 +964,43 @@ namespace dx_localization
         Eigen::Matrix4d anchor_pose;
         Eigen::Matrix<double, 6, 6> anchor_covariance;
         int matched_prior_index = -1;
-        if (!regis_factor_.regisPrior(snapshot->source_frames, candidates, tf_buffer_,
+        if (!regis_factor_.regisPrior(*tracking_source_frames, candidates, tf_buffer_,
                                       anchor_pose, anchor_covariance, matched_prior_index))
         {
           recordRelocalizationResult(false);
           continue;
         }
 
-        const bool frontend_already_reset = frontend_suspended_.load();
+        const bool frontend_already_reset = frontend_session_snapshot_.read(
+          [](const FrontendSessionSnapshot& s)
+          {
+            return s.status != FrontendLifecycleStatus::Active;
+          });
         bool success = false;
         {
           std::lock_guard<std::mutex> lock(backend_mutex_);
-          if (generation_.load() == generation && frames_.currentEpoch() == snapshot->reference.epoch)
+          const bool generation_matches = frontend_session_snapshot_.read(
+            [generation](const FrontendSessionSnapshot& s)
+            {
+              return s.generation == generation;
+            });
+          if (generation_matches && frames_.currentEpoch() == reference.epoch)
           {
-            ++generation_;
+            frontend_session_snapshot_.write([](FrontendSessionSnapshot& s)
+            {
+              ++s.generation;
+              s.status = FrontendLifecycleStatus::Suspended;
+            });
             graph_manager_.reset();
             key_frame_map_.clear();
             if (request.mode == RecoveryMode::Full && !frontend_already_reset)
             {
-              frames_.reset(snapshot->reference.timestamp);
+              frames_.reset(reference.timestamp);
               frontend_queue_.clear();
             }
             registration_queue_.clear();
 
-            FrontendFrame anchor_frame = snapshot->reference;
+            FrontendFrame anchor_frame = reference;
             anchor_frame.epoch = frames_.currentEpoch();
             const int anchor_key = key_frame_map_.insert(anchor_frame, anchor_pose);
             if (anchor_key >= 0)
@@ -858,7 +1016,10 @@ namespace dx_localization
               optimize_fail_streak_.store(0);
               speed_.store(0.0);
               angular_speed_.store(0.0);
-              frontend_suspended_.store(false);
+              frontend_session_snapshot_.write([](FrontendSessionSnapshot& s)
+              {
+                s.status = FrontendLifecycleStatus::Active;
+              });
             }
           }
         }
@@ -866,21 +1027,29 @@ namespace dx_localization
       }
     }
 
-    std::optional<TrackingSourceSnapshot> waitForFreshSnapshot(const std::uint64_t generation)
+    /**@brief 重置前端之后，按照规则获取新的前端帧数据
+     *@param generation 当前会话的前端代次
+     *@return 前端跟踪源帧
+     * **/
+    std::optional<std::vector<FrontendFrame>> waitForFreshSnapshot(const std::uint64_t generation)
     {
-      const double deadline = ros::Time::now().toSec() + reset_timeout_;
+      const double deadline = ros::Time::now().toSec() + reset_timeout_; //重置前端后等待前端数据稳定下来的时间戳
       while (!stopping_)
       {
-        if (generation_.load() != generation)
+        if (!frontend_session_snapshot_.read(
+          [generation](const FrontendSessionSnapshot& s)
+          {
+            return s.generation == generation;
+          }))
         {
           return std::nullopt;
         }
 
-        auto snapshot = frames_.captureLatest(0);
-        if (snapshot && snapshot->reference.epoch == frames_.currentEpoch() &&
-            snapshot->source_frames.size() >= static_cast<std::size_t>(reset_settle_frames_))
+        auto source_frames = frames_.captureLatest();
+        if (source_frames && source_frames->back().epoch == frames_.currentEpoch() &&
+            source_frames->size() >= static_cast<std::size_t>(reset_settle_frames_))
         {
-          return snapshot;
+          return source_frames;
         }
 
         if (ros::Time::now().toSec() >= deadline)
@@ -890,13 +1059,6 @@ namespace dx_localization
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
       }
       return std::nullopt;
-    }
-
-    void recordRelocalizationResult(const bool success)
-    {
-      relocalization_success_.store(success);
-      relocalization_done_.store(true);
-      relocalization_requested_.store(false);
     }
 
     /**@brief 优化线程更新循环
@@ -914,7 +1076,11 @@ namespace dx_localization
         optimization_dirty_ = false;
         lock.unlock();
 
-        const std::uint64_t generation = generation_.load();
+        const std::uint64_t generation = frontend_session_snapshot_.read(
+          [](const FrontendSessionSnapshot& s)
+          {
+            return s.generation;
+          });
         if (!graph_manager_.optimize())
         {
           optimize_fail_streak_.fetch_add(1);
@@ -930,10 +1096,15 @@ namespace dx_localization
         }
 
         std::lock_guard<std::mutex> session(backend_mutex_);
-        if (generation_.load() != generation)
+        if (!frontend_session_snapshot_.read(
+          [generation](const FrontendSessionSnapshot& s)
+          {
+            return s.generation == generation;
+          }))
         {
           continue;
         }
+        DX_LOG_INFO("graph","update optimized pose");
         key_frame_map_.updateOptimizedPoses(poses);
       }
     }
@@ -963,9 +1134,13 @@ namespace dx_localization
      * **/
     void updateState()
     {
+      std::deque<RegistrationOutcome> pending_registration_outcomes;
+      {
+        std::lock_guard<std::mutex> lock(registration_outcomes_mutex_);
+        pending_registration_outcomes.swap(registration_outcomes_);
+      }
+
       const double now = ros::Time::now().toSec();
-      const double accept_translation = config_server_.get<double>("state_machine/accept_translation", 0.5);
-      const double accept_rotation = config_server_.get<double>("state_machine/accept_rotation", 0.2);
       const double max_speed = config_server_.get<double>("state_machine/max_speed", 3.0);
       const double max_angular_speed = config_server_.get<double>("state_machine/max_angular_speed", 2.0);
       const double frontend_timeout = config_server_.get<double>("state_machine/frontend_timeout", 0.5);
@@ -976,195 +1151,250 @@ namespace dx_localization
       const double backoff_base = std::max(0.0, config_server_.get<double>("state_machine/recovery_backoff", 1.0));
       const double backoff_max = std::max(backoff_base, config_server_.get<double>("state_machine/recovery_backoff_max", 10.0));
 
-      const bool registration_ok = registration_ok_.load();
-      const bool consistent = consistency_translation_.load() <= accept_translation &&
-                              consistency_rotation_.load() <= accept_rotation;
-      const bool correction_accepted = correction_accepted_.load();
       const bool velocity_anomaly = speed_.load() > max_speed || angular_speed_.load() > max_angular_speed;
-      const bool local_unreliable = registration_fail_streak_.load() >= registration_failures_to_suspect;
+      const bool local_unreliable = registration_fail_streak_.load() >= registration_failures_to_suspect; //配准失败计数超过阈值
       const bool estimator_fault = optimize_fail_streak_.load() >= lost_after_failures;
       const bool frontend_fresh = last_frame_time_.load() > 0.0 &&
                                   (now - last_frame_time_.load()) <= frontend_timeout;
 
-      LocalizationStatus status = status_.load();
+      LocalizationState state = stateSnapshot();
+      LocalizationStatus status = state.status;
       const LocalizationStatus previous = status;
-      const bool relocalization_done = relocalization_done_.exchange(false);
-      const bool relocalization_success = relocalization_success_.load();
-
-      switch (status)
+      const auto consumed_relocalization = consumeRelocalizationResult();
+      const bool relocalization_done = consumed_relocalization.first;
+      const bool relocalization_success = consumed_relocalization.second;
+      const auto apply_registration_outcome = [&](const RegistrationOutcome& outcome)
       {
-        case LocalizationStatus::Initializing:
-          if (relocalization_done && relocalization_success)
+        std::lock_guard<std::mutex> backend_lock(backend_mutex_);
+        if (!frontend_session_snapshot_.read(
+          [&outcome](const FrontendSessionSnapshot& s)
           {
-            status = LocalizationStatus::Normal;
-            conflict_streak_ = 0;
-            suspect_failures_ = 0;
-            recovery_attempts_ = 0;
-            updateTrustedPose();
-          }
-          else
-          {
-            requestRecoveryIfDue(RecoveryMode::Full, false, now, backoff_base, backoff_max);
-          }
-          break;
+            return s.generation == outcome.generation;
+          }))
+        {
+          return;
+        }
 
-        case LocalizationStatus::Normal:
-          if (velocity_anomaly || local_unreliable || !frontend_fresh)
+        if (status == LocalizationStatus::Normal)
+        {
+          if (outcome.type == RegistrationOutcomeType::Conflict)
           {
-            status = LocalizationStatus::Suspect;
-            conflict_streak_ = 0;
-          }
-          else if (registration_ok && !consistent)
-          {
-            ++conflict_streak_;
-            if (conflict_streak_ >= conflicts_to_degraded)
+            ++state.conflict_streak;
+            if (state.conflict_streak >= conflicts_to_degraded)
             {
               status = LocalizationStatus::ObsDegraded;
             }
           }
           else
           {
-            conflict_streak_ = 0;
-            updateTrustedPose();
+            state.conflict_streak = 0;
+            if (outcome.type == RegistrationOutcomeType::Consistent)
+            {
+              refreshTrustedPose(state);
+            }
+          }
+        }
+        else if (status == LocalizationStatus::ObsDegraded)
+        {
+          if (outcome.type == RegistrationOutcomeType::Consistent)
+          {
+            status = LocalizationStatus::Normal;
+            state.conflict_streak = 0;
+            refreshTrustedPose(state);
+          }
+          else if (outcome.type == RegistrationOutcomeType::Failed)
+          {
+            state.conflict_streak = 0;
+          }
+          else
+          {
+            ++state.conflict_streak;
+            if (state.conflict_streak >= conflicts_to_suspect)
+            {
+              status = LocalizationStatus::Suspect;
+            }
+          }
+        }
+      };
+
+      switch (status)
+      {
+        case LocalizationStatus::Initializing:
+          DX_LOG_INFO("state","Initializing");
+          if (relocalization_done && relocalization_success)
+          {
+            status = LocalizationStatus::Normal;
+            state.resetTrackingCounters();
+            refreshTrustedPose(state);
+          }
+          else
+          {
+            requestRecoveryIfDue(state, RecoveryMode::Full, false, now, backoff_base, backoff_max);
+          }
+          break;
+
+        case LocalizationStatus::Normal:
+          DX_LOG_INFO("state","Normal");
+          DX_LOG_INFO("state","velocity_anomaly: {} ; local_unreliable: {} ; frontend_fresh: {}",velocity_anomaly,local_unreliable,frontend_fresh);
+          if (velocity_anomaly || local_unreliable || !frontend_fresh)
+          {
+            status = LocalizationStatus::Suspect;
+            state.conflict_streak = 0;
+          }
+          else if (pending_registration_outcomes.empty())
+          {
+            refreshTrustedPose(state);
+          }
+          else
+          {
+            for (const RegistrationOutcome& outcome : pending_registration_outcomes)
+            {
+              apply_registration_outcome(outcome);
+            }
           }
           break;
 
         case LocalizationStatus::ObsDegraded:
-          if (correction_accepted && consistent)
-          {
-            status = LocalizationStatus::Normal;
-            conflict_streak_ = 0;
-            updateTrustedPose();
-          }
-          else if (velocity_anomaly || local_unreliable)
+          DX_LOG_INFO("state","ObsDegraded");
+          if (velocity_anomaly || local_unreliable)
           {
             status = LocalizationStatus::Suspect;
           }
-          else if (!consistent)
+          else
           {
-            ++conflict_streak_;
-            if (conflict_streak_ >= conflicts_to_suspect)
+            for (const RegistrationOutcome& outcome : pending_registration_outcomes)
             {
-              status = LocalizationStatus::Suspect;
+              apply_registration_outcome(outcome);
             }
           }
           break;
 
         case LocalizationStatus::Suspect:
+          DX_LOG_INFO("state","Suspect");
           if (relocalization_done && relocalization_success)
           {
             status = LocalizationStatus::Normal;
-            conflict_streak_ = 0;
-            suspect_failures_ = 0;
-            recovery_attempts_ = 0;
-            updateTrustedPose();
+            state.resetTrackingCounters();
+            refreshTrustedPose(state);
           }
           else
           {
             if (relocalization_done && !relocalization_success)
             {
-              ++suspect_failures_;
-              ++recovery_attempts_;
+              ++state.suspect_failures;
+              ++state.recovery_attempts;
             }
-            if (suspect_failures_ >= lost_after_failures || estimator_fault)
+            if (state.suspect_failures >= lost_after_failures || estimator_fault)
             {
-              frontend_reset_applied_.store(false);
-              frontend_reset_done_.store(false);
+              frontend_session_snapshot_.write([](FrontendSessionSnapshot& s)
+              {
+                s.reset_applied = false;
+              });
               status = LocalizationStatus::Lost;
             }
             else
             {
-              requestRecoveryIfDue(RecoveryMode::Light, false, now, backoff_base, backoff_max);
+              requestRecoveryIfDue(state, RecoveryMode::Light, false, now, backoff_base, backoff_max);
             }
           }
           break;
 
         case LocalizationStatus::Lost:
+          DX_LOG_INFO("state","Lost");
           if (relocalization_done && relocalization_success)
           {
             status = LocalizationStatus::Normal;
-            conflict_streak_ = 0;
-            suspect_failures_ = 0;
-            recovery_attempts_ = 0;
-            frontend_reset_applied_.store(false);
-            frontend_reset_done_.store(false);
-            updateTrustedPose();
+            state.resetTrackingCounters();
+            frontend_session_snapshot_.write([](FrontendSessionSnapshot& s)
+            {
+              s.reset_applied = false;
+              s.status = FrontendLifecycleStatus::Active;
+            });
+            refreshTrustedPose(state);
           }
           else
           {
             if (relocalization_done && !relocalization_success)
             {
-              ++recovery_attempts_;
+              ++state.recovery_attempts;
             }
-            requestRecoveryIfDue(RecoveryMode::Full,
-                                 !frontend_reset_applied_.load() && !reset_service_.empty(),
+            const bool reset_applied = frontend_session_snapshot_.read(
+              [](const FrontendSessionSnapshot& s)
+              {
+                return s.reset_applied;
+              });
+            requestRecoveryIfDue(state, RecoveryMode::Full,
+                                 !reset_applied && !reset_service_.empty(),
                                  now, backoff_base, backoff_max);
           }
           break;
       }
 
-      status_.store(status);
-      publishSnapshot(status, previous);
+      state.status = status;
+      {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        state_ = state;
+      }
+      publishSnapshot(state, previous);
       publishPose();
+      publishOptimizedPose();
     }
 
     /**@brief 在没有在途请求且距离上一次发起重定位的时刻之间的时间间隔超出指定时间时向重定位序列插入一条重定位请求
      * **/
-    void requestRecoveryIfDue(const RecoveryMode mode, const bool reset_frontend, const double now,
-                              const double backoff_base, const double backoff_max)
+    void requestRecoveryIfDue(LocalizationState& state, const RecoveryMode mode, const bool reset_frontend,
+                              const double now, const double backoff_base, const double backoff_max)
     {
-      if (relocalization_requested_.exchange(true)) //已发出重定位请求的情况
+      if (!tryMarkRelocalizationRequested())
       {
         return;
       }
 
-      const double backoff = std::min(backoff_max, backoff_base * static_cast<double>(std::max(1, recovery_attempts_))); //再次发起重定位的时间间隔
-      if (now < next_recovery_time_)
+      const double backoff = std::min(backoff_max, backoff_base * static_cast<double>(std::max(1, state.recovery_attempts))); //再次发起重定位的时间间隔
+      if (now < state.next_recovery_time)
       {
-        relocalization_requested_.store(false);
+        setRelocalizationRequested(false);
         return;
       }
 
-      relocalization_done_.store(false);
-      relocalization_success_.store(false);
+      clearRelocalizationResult();
       if (!relocalization_queue_.push(RecoveryRequest{mode, reset_frontend}))
       {
-        relocalization_requested_.store(false);
+        setRelocalizationRequested(false);
         return;
       }
-      next_recovery_time_ = now + backoff;
+      state.next_recovery_time = now + backoff;
     }
 
-    /**@brief 获取最新的受信任的位姿，存入trusted_pose_中
+    /**@brief 获取最新的受信任的位姿，写入状态快照
      * **/
-    void updateTrustedPose()
+    void refreshTrustedPose(LocalizationState& state) const
     {
       Keyframe latest;
       if (key_frame_map_.getLatest(&latest))
       {
-        std::lock_guard<std::mutex> lock(state_mutex_);
-        trusted_pose_ = latest.optimized_pose;
+        state.trusted_pose = latest.optimized_pose;
       }
     }
 
-    void publishSnapshot(const LocalizationStatus current, const LocalizationStatus previous)
+    void publishSnapshot(const LocalizationState& state, const LocalizationStatus previous)
     {
       Keyframe latest;
       const bool has_latest = key_frame_map_.getLatest(&latest);
 
       std::lock_guard<std::mutex> lock(state_mutex_);
       snapshot_.previous_state = previous;
-      snapshot_.current_state = current;
+      snapshot_.current_state = state.status;
       snapshot_.has_priori_map = config_server_.get<bool>("map/enable", true);
       snapshot_.enable_sc = config_server_.get<bool>("scan_context/enable", true);
-      snapshot_.doubtful_count = conflict_streak_;
+      snapshot_.doubtful_count = state.conflict_streak;
       if (has_latest)
       {
         snapshot_.current_pose = matrixToPose(latest.optimized_pose);
       }
-      if (trusted_pose_)
+      if (state.trusted_pose)
       {
-        snapshot_.recently_trusted_pose = matrixToPose(*trusted_pose_);
+        snapshot_.recently_trusted_pose = matrixToPose(*state.trusted_pose);
       }
     }
 
@@ -1194,23 +1424,20 @@ namespace dx_localization
       odom_pub_.publish(odometry_msg);
 
       std::string odom_frame = odom_frame_;
-      Eigen::Matrix4d map_to_odom = Eigen::Matrix4d::Identity();
-      if (odometry)
+      if (odometry && !odometry->frame_id.empty())
       {
-        if (!odometry->frame_id.empty())
-        {
-          odom_frame = odometry->frame_id;
-        }
-        map_to_odom = (*body_pose) * odometry->pose.inverse();
+        odom_frame = odometry->frame_id;
       }
-      else
+
+      Keyframe latest;
+      if (!key_frame_map_.getLatest(&latest))
       {
-        Keyframe latest;
-        if (!key_frame_map_.getLatest(&latest))
-        {
-          return;
-        }
-        map_to_odom = latest.optimized_pose * latest.odom_pose.inverse();
+        return;
+      }
+      const Eigen::Matrix4d map_to_odom = latest.optimized_pose * latest.odom_pose.inverse();
+      if (!map_to_odom.allFinite())
+      {
+        return;
       }
 
       const geometry_msgs::Pose map_to_odom_pose = matrixToPose(map_to_odom);
@@ -1222,6 +1449,37 @@ namespace dx_localization
       transform.transform.translation.y = map_to_odom_pose.position.y;
       transform.transform.translation.z = map_to_odom_pose.position.z;
       transform.transform.rotation = map_to_odom_pose.orientation;
+      tf_broadcaster_.sendTransform(transform);
+    }
+
+    void publishOptimizedPose()
+    {
+      if (!publisher_enable_)
+      {
+        return;
+      }
+
+      Keyframe latest;
+      if (!key_frame_map_.getLatest(&latest))
+      {
+        return;
+      }
+
+      const ros::Time stamp = ros::Time::now();
+      geometry_msgs::PoseStamped message;
+      message.header.stamp = stamp;
+      message.header.frame_id = map_frame_;
+      message.pose = matrixToPose(latest.optimized_pose);
+      optimized_pose_pub_.publish(message);
+
+      geometry_msgs::TransformStamped transform{};
+      transform.header.stamp = stamp;
+      transform.header.frame_id = map_frame_;
+      transform.child_frame_id = "optimized_body";
+      transform.transform.translation.x = message.pose.position.x;
+      transform.transform.translation.y = message.pose.position.y;
+      transform.transform.translation.z = message.pose.position.z;
+      transform.transform.rotation = message.pose.orientation;
       tf_broadcaster_.sendTransform(transform);
     }
 
@@ -1246,8 +1504,11 @@ namespace dx_localization
     ros::Subscriber odometry_sub_;
     ros::Subscriber cloud_sub_;
     double sync_tolerance_ = 0.05;
+    ros::Time last_regis_time_{};
+    int regis_freq_{};
 
     ros::Publisher odom_pub_;
+    ros::Publisher optimized_pose_pub_;
     tf2_ros::TransformBroadcaster tf_broadcaster_;
     bool publisher_enable_ = true;
     bool publisher_use_prediction_ = true;
@@ -1260,44 +1521,34 @@ namespace dx_localization
     std::string reset_service_ = "/pointlio/reset";
     double reset_timeout_ = 5.0;
     int reset_settle_frames_ = 3;
-    std::atomic<bool> frontend_reset_applied_{false};
-    std::atomic<bool> frontend_reset_done_{false};
-    std::atomic<bool> frontend_suspended_{false};
 
     std::atomic<bool> stopping_{false};
-    std::atomic<bool> relocalization_requested_{false};
-    std::atomic<std::uint64_t> generation_{0};
     std::mutex backend_mutex_;
 
+    mutable std::mutex frontend_state_mutex_;
+    FrontendSessionSnapshot frontend_session_state_;
+    SnapshotManager<FrontendSessionSnapshot> frontend_session_snapshot_;
+
     BoundedQueue<FrontendFrame> frontend_queue_;
-    BoundedQueue<int> registration_queue_;
+    BoundedQueue<RegistrationRequest> registration_queue_;
     BoundedQueue<RecoveryRequest> relocalization_queue_;
+
+    std::mutex registration_outcomes_mutex_;
+    std::deque<RegistrationOutcome> registration_outcomes_;
 
     std::mutex optimization_mutex_;
     std::condition_variable optimization_condition_;
     bool optimization_dirty_ = false;
 
-    std::atomic<bool> registration_ok_{false};
-    std::atomic<double> registration_inlier_{0.0};
     std::atomic<int> registration_fail_streak_{0};
-    std::atomic<double> consistency_translation_{std::numeric_limits<double>::infinity()};
-    std::atomic<double> consistency_rotation_{std::numeric_limits<double>::infinity()};
-    std::atomic<bool> correction_accepted_{false};
     std::atomic<int> optimize_fail_streak_{0};
     std::atomic<double> speed_{0.0};
     std::atomic<double> angular_speed_{0.0};
     std::atomic<double> last_frame_time_{0.0};
-    std::atomic<bool> relocalization_done_{false};
-    std::atomic<bool> relocalization_success_{false};
 
-    std::atomic<LocalizationStatus> status_{LocalizationStatus::Initializing};
     mutable std::mutex state_mutex_;
+    LocalizationState state_;
     LocalizationSnapshot snapshot_;
-    std::optional<Eigen::Matrix4d> trusted_pose_;
-    int conflict_streak_ = 0; //全局观测与预测连续冲突的次数
-    int suspect_failures_ = 0; //SUSPECT状态下恢复失败次数
-    int recovery_attempts_ = 0; //恢复尝试次数
-    double next_recovery_time_ = 0.0;
     std::mutex state_wait_mutex_;
     std::condition_variable state_condition_;
 

@@ -8,6 +8,7 @@
 #include <tf2_ros/buffer.h>
 #include <tf2_ros/transform_listener.h>
 #include "common/config_server.hpp"
+#include "common/logging.hpp"
 #include "common/state_machine.hpp"
 #include "initialize.hpp"
 #include "common/types.hpp"
@@ -24,12 +25,30 @@ namespace dx_localization
   public:
     Localization() = default;
 
+    ~Localization() override
+    {
+      if (localization_manager_)
+      {
+        localization_manager_.reset();
+      }
+      logging::flush();
+      logging::shutdown();
+    }
+
     void onInit() override
     {
+      logging::initBootstrap();
       const std::string config_file = getPrivateNodeHandle().param<std::string>("config_file", "");
       if (!config_file.empty())
       {
         config_server_.load(config_file);
+      }
+      try
+      {
+        logging::configure(config_server_, getName());
+      }
+      catch (const std::exception&)
+      {
       }
 
       tf_listener_ = std::make_unique<tf2_ros::TransformListener>(tf_buffer_);

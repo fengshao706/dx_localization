@@ -93,6 +93,38 @@ namespace dx_localization
       return addRelativeFactor(from_index, to_index, relative_pose, covariance, timestamp);
     }
 
+    bool addRegistrationFactor(const int from_index, const int to_index,
+                               const Eigen::Matrix4d& relative_in_from_frame,
+                               const Eigen::Matrix4d& from_pose_of_relative,
+                               const Eigen::Matrix<double, 6, 6> covariance, const double timestamp)
+    {
+      try
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const gtsam::Key from_key = gtsam::Symbol('x', static_cast<uint64_t>(from_index));
+        const gtsam::Key to_key = gtsam::Symbol('x', static_cast<uint64_t>(to_index));
+        if (from_key == to_key || !values_.exists(from_key) || !values_.exists(to_key))
+        {
+          return false;
+        }
+
+        const gtsam::Pose3 from_current = values_.at<gtsam::Pose3>(from_key);
+        const gtsam::Pose3 from_snapshot(from_pose_of_relative);
+        const gtsam::Pose3 relative =
+          from_current * from_snapshot.inverse() * gtsam::Pose3(relative_in_from_frame);
+        const auto noise = gtsam::noiseModel::Gaussian::Covariance(toGtsamCovariance(covariance));
+
+        graph_.add(gtsam::BetweenFactor<gtsam::Pose3>(from_key, to_key, relative, noise));
+        key_stamps_.emplace(to_key, timestamp);
+      }
+      catch (const std::exception&)
+      {
+        return false;
+      }
+      notifyChange();
+      return true;
+    }
+
     /**@brief 添加运行时配准因子
      * **/
     bool addRegisFactor(const int index, const Eigen::Matrix4d& measurement,
@@ -102,15 +134,14 @@ namespace dx_localization
       {
         std::lock_guard<std::mutex> lock(mutex_);
         const gtsam::Key key = gtsam::Symbol('x', static_cast<uint64_t>(index));
+        if (!values_.exists(key) || sqrt_information.rows() == 0 || sqrt_information.cols() != 6)
+        {
+          return false;
+        }
         const gtsam::Pose3 pose(measurement);
 
         graph_.emplace_shared<ProjectedPoseFactor>(key, pose, sqrt_information);
-
-        if (!values_.exists(key))
-        {
-          values_.insert(key, pose);
-          key_stamps_[key] = timestamp;
-        }
+        key_stamps_.emplace(key, timestamp);
       }
       catch (const std::exception&)
       {
