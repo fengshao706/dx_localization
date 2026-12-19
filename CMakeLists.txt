@@ -148,6 +148,7 @@ include_directories(
 ## Declare a C++ library
  add_library(${PROJECT_NAME} SHARED
    src/nodelet.cpp
+   src/localization_manager.cpp
    thirdparty/Scancontext/Scancontext.cpp
  )
 
