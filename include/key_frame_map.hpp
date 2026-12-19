@@ -85,9 +85,6 @@ namespace dx_localization
       if (keyframes_.empty()) {
         return true;
       }
-      if (frame.epoch != keyframes_.back().epoch) {
-        return true;
-      }
 
       const double dt = frame.timestamp.toSec() - keyframes_.back().timestamp;
       if (min_adjacent_frame_time_interval_ > 0.0 && dt < min_adjacent_frame_time_interval_) {
@@ -325,7 +322,7 @@ namespace dx_localization
       if (!keyframes_.empty())
       {
         const Keyframe& last = keyframes_.back();
-        if (last.epoch != frame.epoch || frame.timestamp.toSec() <= last.timestamp)
+        if (frame.timestamp.toSec() <= last.timestamp)
         {
           return -1;
         }
@@ -338,7 +335,6 @@ namespace dx_localization
 
       Keyframe keyframe;
       keyframe.index = next_index_++;
-      keyframe.epoch = frame.epoch;
       keyframe.timestamp = frame.timestamp.toSec();
       keyframe.odom_pose = odom;
       keyframe.optimized_pose = initial_map_pose;

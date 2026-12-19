@@ -25,22 +25,11 @@ namespace dx_localization
     Normal,
     ObsDegraded,
     Suspect,
-    Lost,
-  };
-
-  enum class FrontendLifecycleStatus
-  {
-    Active,
-    Suspended,
-    AwaitingFreshFrames,
-    FreshFramesReady,
   };
 
   struct FrontendSessionSnapshot
   {
-    FrontendLifecycleStatus status = FrontendLifecycleStatus::Active;
     std::uint64_t generation = 0;
-    bool reset_applied = false;
     bool relocalization_requested = false;
     bool relocalization_done = false;
     bool relocalization_success = false;
@@ -50,7 +39,6 @@ namespace dx_localization
   {
     LocalizationStatus status = LocalizationStatus::Initializing;
     int conflict_streak = 0;
-    int suspect_failures = 0;
     int recovery_attempts = 0;
     double next_recovery_time = 0.0;
     std::optional<Eigen::Matrix4d> trusted_pose{};
@@ -58,7 +46,6 @@ namespace dx_localization
     void resetTrackingCounters()
     {
       conflict_streak = 0;
-      suspect_failures = 0;
       recovery_attempts = 0;
     }
   };
@@ -72,7 +59,6 @@ namespace dx_localization
   struct FrontendFrame
   {
     ros::Time timestamp{};
-    std::uint64_t epoch = 0;
     geometry_msgs::Pose camera_init2body{};
     nav_msgs::Odometry odometry{};
     pcl::PointCloud<pcl::PointXYZI>::Ptr cloud_ptr{new pcl::PointCloud<pcl::PointXYZI>};
@@ -100,7 +86,6 @@ namespace dx_localization
 
   struct Keyframe {
     int index = -1;
-    std::uint64_t epoch = 0;
     double timestamp = 0.0;
     Eigen::Matrix4d odom_pose = Eigen::Matrix4d::Identity();       // 原始 T_odom_sensor
     Eigen::Matrix4d optimized_pose = Eigen::Matrix4d::Identity();  // 图优化后的 T_map_sensor

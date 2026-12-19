@@ -30,10 +30,7 @@
     "odom_history_num": 200,
     "sync_tolerance": 0.05,
     "odom_trans_std": 0.05,
-    "odom_rot_std": 0.02,
-    "reset_service": "/pointlio/reset",
-    "reset_timeout": 5.0,
-    "reset_settle_frames": 10
+    "odom_rot_std": 0.02
   },
   "gicp": {
     "enable": true,
@@ -91,7 +88,6 @@
     "conflicts_to_degraded": 5,
     "conflicts_to_suspect": 10,
     "registration_failures_to_suspect": 10,
-    "lost_after_failures": 12,
     "recovery_backoff": 1.0,
     "recovery_backoff_max": 10.0
   },
