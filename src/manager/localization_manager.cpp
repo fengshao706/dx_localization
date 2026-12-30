@@ -2,9 +2,10 @@
 // Created by root on 2026/11/29.
 //
 
-#include "localization_manager.hpp"
+#include "../../include/manager/localization_manager.hpp"
 
 #include <geometry_msgs/PoseStamped.h>
+#include <geometry_msgs/TransformStamped.h>
 #include <pcl_conversions/pcl_conversions.h>
 
 #include <algorithm>
@@ -20,238 +21,10 @@
 
 namespace dx_localization
 {
-  FrontendFramesManager::FrontendFramesManager(ros::NodeHandle& local_nh, ConfigServer& config_server)
-    : local_nh_(local_nh),
-      config_server_(config_server),
-      history_frame_num_(static_cast<std::size_t>(std::max(1, config_server.get<int>("frontend/history_frame_num", 10)))),
-      odom_history_num_(static_cast<std::size_t>(std::max(1, config_server.get<int>("frontend/odom_history_num", 200)))),
-      tracking_frame_(static_cast<std::size_t>(std::max(1, config_server.get<int>("frontend/tracking_frame", 5))))
-  {
-  }
-
-  bool FrontendFramesManager::isAllowAcceptance(const FrontendFrame& frame) const
-  {
-    if (!std::isfinite(frame.timestamp.toSec()) ||
-        !frame.cloud_ptr || frame.cloud_ptr->empty())
-    {
-      return false;
-    }
-    return !latest_frame_.has_value() || frame.timestamp >= latest_frame_->timestamp;
-  }
-
-  void FrontendFramesManager::appendLocked(const FrontendFrame& frame)
-  {
-    latest_frame_ = frame;
-
-    if (!frontend_frames_.empty() &&
-        frame.timestamp.toSec() + 1.0e-3 < frontend_frames_.back().timestamp.toSec())
-    {
-      frontend_frames_.clear();
-    }
-    frontend_frames_.push_back(frame);
-    while (frontend_frames_.size() > history_frame_num_) {
-      frontend_frames_.pop_front();
-    }
-  }
-
-  bool FrontendFramesManager::tryAppendLocked(const FrontendFrame& frame)
-  {
-    if (!isAllowAcceptance(frame))
-    {
-      return false;
-    }
-    appendLocked(frame);
-    return true;
-  }
-
-  bool FrontendFramesManager::submitOdometryLocked(const nav_msgs::Odometry& odometry)
-  {
-    const ros::Time stamp = odometry.header.stamp;
-    if (!std::isfinite(stamp.toSec()))
-    {
-      return false;
-    }
-    const auto matrix = poseToMatrix(odometry.pose.pose);
-    if (!matrix)
-    {
-      return false;
-    }
-    if (!odom_frames_.empty() && stamp.toSec() + 1.0e-3 < odom_frames_.back().timestamp.toSec())
-    {
-      odom_frames_.clear();
-    }
-    odom_frames_.push_back(OdomSample{stamp, *matrix, odometry.header.frame_id});
-    while (odom_frames_.size() > odom_history_num_)
-    {
-      odom_frames_.pop_front();
-    }
-    return true;
-  }
-
-  std::optional<FrontendFrame> FrontendFramesManager::submitCloudLocked(const ros::Time& stamp,
-                                                                       const pcl::PointCloud<pcl::PointXYZI>::Ptr& cloud,
-                                                                       const double tolerance_seconds)
-  {
-    if (!cloud || cloud->empty() || !std::isfinite(stamp.toSec()))
-    {
-      return std::nullopt;
-    }
-    const auto pose = poseAtLocked(stamp.toSec(), tolerance_seconds);
-    if (!pose)
-    {
-      return std::nullopt;
-    }
-
-    FrontendFrame frame;
-    frame.timestamp = stamp;
-    frame.cloud_ptr = cloud;
-    frame.odometry.header.stamp = stamp;
-    frame.odometry.pose.pose = matrixToPose(*pose);
-    frame.camera_init2body = frame.odometry.pose.pose;
-
-    if (!tryAppendLocked(frame))
-    {
-      return std::nullopt;
-    }
-    return frame;
-  }
-
-  geometry_msgs::Pose FrontendFramesManager::matrixToPose(const Eigen::Matrix4d& matrix)
-  {
-    Eigen::Quaterniond rotation(matrix.block<3, 3>(0, 0));
-    rotation.normalize();
-
-    geometry_msgs::Pose pose;
-    pose.position.x = matrix(0, 3);
-    pose.position.y = matrix(1, 3);
-    pose.position.z = matrix(2, 3);
-    pose.orientation.x = rotation.x();
-    pose.orientation.y = rotation.y();
-    pose.orientation.z = rotation.z();
-    pose.orientation.w = rotation.w();
-    return pose;
-  }
-
-  bool FrontendFramesManager::submitOdometry(const nav_msgs::Odometry& odometry)
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return submitOdometryLocked(odometry);
-  }
-
-  std::optional<FrontendFrame> FrontendFramesManager::submitCloud(const ros::Time& stamp,
-                                                                  const pcl::PointCloud<pcl::PointXYZI>::Ptr& cloud,
-                                                                  const double tolerance_seconds)
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return submitCloudLocked(stamp, cloud, tolerance_seconds);
-  }
-
-  std::optional<std::vector<FrontendFrame>> FrontendFramesManager::captureLatest()
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (frontend_frames_.empty())
-    {
-      return std::nullopt;
-    }
-    const std::size_t count = std::min(tracking_frame_, frontend_frames_.size());
-
-    return std::vector<FrontendFrame>(frontend_frames_.end() - static_cast<std::ptrdiff_t>(count),
-                                      frontend_frames_.end());
-  }
-
-  std::optional<Eigen::Matrix4d> FrontendFramesManager::poseToMatrix(const geometry_msgs::Pose& pose)
-  {
-    Eigen::Quaterniond rotation(pose.orientation.w, pose.orientation.x, pose.orientation.y, pose.orientation.z);
-    if (!rotation.coeffs().allFinite() || rotation.norm() <= 1.0e-12)
-    {
-      return std::nullopt;
-    }
-    rotation.normalize();
-
-    Eigen::Matrix4d matrix = Eigen::Matrix4d::Identity();
-    matrix.block<3, 3>(0, 0) = rotation.toRotationMatrix();
-    matrix.block<3, 1>(0, 3) = Eigen::Vector3d(pose.position.x, pose.position.y, pose.position.z);
-    return matrix.allFinite() ? std::optional<Eigen::Matrix4d>(matrix) : std::nullopt;
-  }
-
-  std::optional<Eigen::Matrix4d> FrontendFramesManager::poseAt(const double timestamp,
-                                                               const double tolerance_seconds) const
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return poseAtLocked(timestamp, tolerance_seconds);
-  }
-
-  std::optional<OdomSample> FrontendFramesManager::latestOdometry() const
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (odom_frames_.empty())
-    {
-      return std::nullopt;
-    }
-    return odom_frames_.back();
-  }
-
-  std::optional<Eigen::Matrix4d> FrontendFramesManager::poseAtLocked(const double timestamp,
-                                                                     const double tolerance_seconds) const
-  {
-    if (odom_frames_.empty() || !std::isfinite(timestamp) || !std::isfinite(tolerance_seconds) ||
-        tolerance_seconds < 0.0)
-    {
-      return std::nullopt;
-    }
-
-    const auto right = std::lower_bound(
-      odom_frames_.begin(), odom_frames_.end(), timestamp,
-      [](const OdomSample& sample, const double query) { return sample.timestamp.toSec() < query; });
-
-    const auto accept_nearest = [&](const OdomSample& sample) -> std::optional<Eigen::Matrix4d> {
-      if (!std::isfinite(sample.timestamp.toSec()) ||
-          std::abs(sample.timestamp.toSec() - timestamp) > tolerance_seconds)
-      {
-        return std::nullopt;
-      }
-      return sample.pose;
-    };
-
-    if (right == odom_frames_.begin())
-    {
-      return accept_nearest(*right);
-    }
-    if (right == odom_frames_.end())
-    {
-      return accept_nearest(*std::prev(right));
-    }
-
-    const OdomSample& left_sample = *std::prev(right);
-    const OdomSample& right_sample = *right;
-    const double left_gap = timestamp - left_sample.timestamp.toSec();
-    const double right_gap = right_sample.timestamp.toSec() - timestamp;
-    const double span = right_sample.timestamp.toSec() - left_sample.timestamp.toSec();
-    if (!std::isfinite(span) || span <= 1.0e-12 ||
-        left_gap > tolerance_seconds || right_gap > tolerance_seconds)
-    {
-      return left_gap <= right_gap ? accept_nearest(left_sample) : accept_nearest(right_sample);
-    }
-
-    const double alpha = std::clamp(left_gap / span, 0.0, 1.0);
-    Eigen::Quaterniond left_rotation(left_sample.pose.block<3, 3>(0, 0));
-    Eigen::Quaterniond right_rotation(right_sample.pose.block<3, 3>(0, 0));
-    if (left_rotation.dot(right_rotation) < 0.0)
-    {
-      right_rotation.coeffs() *= -1.0;
-    }
-
-    Eigen::Matrix4d interpolated = Eigen::Matrix4d::Identity();
-    interpolated.block<3, 3>(0, 0) = left_rotation.slerp(alpha, right_rotation).toRotationMatrix();
-    interpolated.block<3, 1>(0, 3) =
-      (1.0 - alpha) * left_sample.pose.block<3, 1>(0, 3) + alpha * right_sample.pose.block<3, 1>(0, 3);
-    return interpolated.allFinite() ? std::optional<Eigen::Matrix4d>(interpolated) : std::nullopt;
-  }
-
   LocalizationManager::LocalizationManager(ros::NodeHandle& nh, ConfigServer& config_server,
                                            std::vector<PriorMapFrame>& prior_map_frames,
                                            const tf2_ros::Buffer& tf_buffer)
-    : frames_(nh, config_server),
+    : frames_(nh, config_server, tf_buffer),
       key_frame_map_(config_server),
       regis_factor_(prior_map_frames, config_server, tf_buffer),
       config_server_(config_server),
@@ -261,7 +34,7 @@ namespace dx_localization
       relocalization_queue_(1)
   {
     const std::string odometry_topic = config_server.get<std::string>("ros/odometry_topic", "/fastlio/odometry");
-    const std::string cloud_topic = config_server.get<std::string>("ros/cloud_registered_body_topic", "/cloud_registered_body");
+    const std::string cloud_topic = config_server.get<std::string>("ros/cloud_registered_topic", "/cloud_registered");
     const int queue_size = config_server.get<int>("common/queue_size", 10);
     sync_tolerance_ = config_server.get<double>("frontend/sync_tolerance", 0.05);
     odom_trans_std_ = config_server.get<double>("frontend/odom_trans_std", 0.05);
@@ -286,11 +59,15 @@ namespace dx_localization
     map_frame_ = config_server.get<std::string>("ros/globalmap_frame", "map");
     odom_frame_ = config_server.get<std::string>("publisher/odom_frame", "camera_init");
     cloud_frame_ = config_server.get<std::string>("ros/cloud_frame", "body");
+    localization_topic_ = config_server.get<std::string>("publisher/localization_topic", "/shinji/result");
+    slam_odometry_topic_ = config_server.get<std::string>("publisher/slam_odometry_topic", "/slam/odometry");
 
     odom_pub_ = nh.advertise<nav_msgs::Odometry>(
       config_server.get<std::string>("publisher/odometry_topic", "/localization/odometry"), queue_size);
     optimized_pose_pub_ = nh.advertise<geometry_msgs::PoseStamped>(
       "/localization/optimized_pose", queue_size);
+    localization_result_pub_ = nh.advertise<geometry_msgs::TransformStamped>(localization_topic_, queue_size);
+    slam_odometry_pub_ = nh.advertise<nav_msgs::Odometry>(slam_odometry_topic_, queue_size);
 
     regis_freq_ = config_server_.get<int>("gicp/regis_freq",1);
 
@@ -310,52 +87,32 @@ namespace dx_localization
     stopWorkers();
   }
 
-  bool LocalizationManager::tryMarkRelocalizationRequested()
-  {
-    std::lock_guard<std::mutex> lock(frontend_state_mutex_);
-    if (frontend_session_state_.relocalization_requested)
-    {
-      return false;
-    }
-    frontend_session_state_.relocalization_requested = true;
-    return true;
-  }
-
-  void LocalizationManager::setRelocalizationRequested(const bool requested)
-  {
-    std::lock_guard<std::mutex> lock(frontend_state_mutex_);
-    frontend_session_state_.relocalization_requested = requested;
-  }
-
-  void LocalizationManager::clearRelocalizationResult()
-  {
-    std::lock_guard<std::mutex> lock(frontend_state_mutex_);
-    frontend_session_state_.relocalization_done = false;
-    frontend_session_state_.relocalization_success = false;
-  }
-
   void LocalizationManager::recordRelocalizationResult(const bool success)
   {
     frontend_session_snapshot_.write([success](FrontendSessionSnapshot& snapshot)
     {
       snapshot.relocalization_success = success;
       snapshot.relocalization_done = true;
-      snapshot.relocalization_requested = false;
     });
   }
 
   std::pair<bool, bool> LocalizationManager::consumeRelocalizationResult()
   {
-    std::lock_guard<std::mutex> lock(frontend_state_mutex_);
-    const std::pair<bool, bool> result{frontend_session_state_.relocalization_done,
-                                      frontend_session_state_.relocalization_success};
-    frontend_session_state_.relocalization_done = false;
-    return result;
+    return frontend_session_snapshot_.write([](FrontendSessionSnapshot& s)
+    {
+      const std::pair<bool, bool> result{s.relocalization_done, s.relocalization_success};
+      s.relocalization_done = false;
+      return result;
+    });
   }
 
   void LocalizationManager::onOdometry(const nav_msgs::OdometryConstPtr& msg)
   {
-    frames_.submitOdometry(*msg);
+    const bool accepted = frames_.submitOdometry(*msg);
+    if (accepted && publisher_enable_)
+    {
+      slam_odometry_pub_.publish(*msg);
+    }
   }
 
   void LocalizationManager::onCloudBody(const sensor_msgs::PointCloud2ConstPtr& msg)
@@ -381,9 +138,12 @@ namespace dx_localization
     return covariance;
   }
 
-  std::optional<Eigen::Matrix4d> LocalizationManager::computeOutputPose() const
+  std::optional<Eigen::Matrix4d> LocalizationManager::currentOutputPose() const
   {
-    const LocalizationState state = stateSnapshot();
+    const LocalizationState state = state_.read([](const LocalizationState& s)
+    {
+      return s;
+    });
     if (state.status == LocalizationStatus::Initializing)
     {
       return std::nullopt;
@@ -481,7 +241,7 @@ namespace dx_localization
       {
         return frontend_session_snapshot = s;
       });
-      if (frontend_session_snapshot.generation == generation)
+      if (frontend_session_snapshot.generation != generation)
       {
         continue;
       }
@@ -521,6 +281,7 @@ namespace dx_localization
 
   void LocalizationManager::registrationLoop()
   {
+    ROS_INFO("----------registrationLoop---------");
     if (ros::Time::now() - last_regis_time_ < ros::Duration(1.0 / regis_freq_)) //限制配准频率
     {
       return;
@@ -605,7 +366,10 @@ namespace dx_localization
           generation, consistent ? RegistrationOutcomeType::Consistent : RegistrationOutcomeType::Conflict});
       }
 
-      const LocalizationStatus status = statusSnapshot();
+      const LocalizationStatus status = state_.read([](const LocalizationState& s)
+      {
+        return s.status;
+      });
       const bool allow_correction = consistent &&
                                     (status == LocalizationStatus::Normal ||
                                      status == LocalizationStatus::ObsDegraded);
@@ -645,8 +409,15 @@ namespace dx_localization
         continue;
       }
 
+      const LocalizationState state = state_.read([](const LocalizationState& s)
+      {
+        return s;
+      });
+      const bool is_initialize = state.status == LocalizationStatus::Initializing ||
+                                 !state.trusted_pose.has_value();
       const std::vector<ScanContextCandidate> candidates =
-        regis_factor_.searchCandidates(*reference.cloud_ptr, reference.timestamp);
+        regis_factor_.searchCandidates(*reference.cloud_ptr, reference.timestamp,
+                                       is_initialize, state.trusted_pose);
       if (candidates.empty())
       {
         recordRelocalizationResult(false);
@@ -778,12 +549,19 @@ namespace dx_localization
     const bool frontend_fresh = last_frame_time_.load() > 0.0 &&
                                 (now - last_frame_time_.load()) <= frontend_timeout_;
 
-    LocalizationState state = stateSnapshot();
+    LocalizationState state = state_.read([](const LocalizationState& s)
+    {
+      return s;
+    });
     LocalizationStatus status = state.status;
     const LocalizationStatus previous = status;
     const auto consumed_relocalization = consumeRelocalizationResult();
     const bool relocalization_done = consumed_relocalization.first;
     const bool relocalization_success = consumed_relocalization.second;
+    if (relocalization_done)
+    {
+      state.relocalization_in_flight = false;
+    }
     const auto apply_registration_outcome = [&](const RegistrationOutcome& outcome)
     {
       std::lock_guard<std::mutex> backend_lock(backend_mutex_);
@@ -855,8 +633,10 @@ namespace dx_localization
         break;
 
       case LocalizationStatus::Normal:
-        DX_LOG_INFO("state","Normal");
-        DX_LOG_INFO("state","velocity_anomaly: {} ; local_unreliable: {} ; frontend_fresh: {}",velocity_anomaly,local_unreliable,frontend_fresh);
+        DX_LOG_THROTTLE("state", spdlog::level::info, 1000, "state_normal", "Normal");
+        DX_LOG_THROTTLE("state", spdlog::level::info, 1000, "state_normal_flags",
+                        "velocity_anomaly: {} ; local_unreliable: {} ; frontend_fresh: {}",
+                        velocity_anomaly, local_unreliable, frontend_fresh);
         if (velocity_anomaly || local_unreliable || !frontend_fresh)
         {
           status = LocalizationStatus::Suspect;
@@ -910,10 +690,10 @@ namespace dx_localization
     }
 
     state.status = status;
+    state_.write([&state](LocalizationState& s)
     {
-      std::lock_guard<std::mutex> lock(state_mutex_);
-      state_ = state;
-    }
+      s = state;
+    });
     publishSnapshot(state, previous);
     publishPose();
     publishOptimizedPose();
@@ -922,24 +702,16 @@ namespace dx_localization
   void LocalizationManager::requestRecoveryIfDue(LocalizationState& state, const double now,
                                                  const double backoff_base, const double backoff_max)
   {
-    if (!tryMarkRelocalizationRequested())
+    if (now < state.next_recovery_time || state.relocalization_in_flight)
     {
       return;
     }
-
-    const double backoff = std::min(backoff_max, backoff_base * static_cast<double>(std::max(1, state.recovery_attempts))); //再次发起重定位的时间间隔
-    if (now < state.next_recovery_time)
-    {
-      setRelocalizationRequested(false);
-      return;
-    }
-
-    clearRelocalizationResult();
     if (!relocalization_queue_.push(true))
     {
-      setRelocalizationRequested(false);
       return;
     }
+    state.relocalization_in_flight = true;
+    const double backoff = std::min(backoff_max, backoff_base * static_cast<double>(std::max(1, state.recovery_attempts)));
     state.next_recovery_time = now + backoff;
   }
 
@@ -957,20 +729,22 @@ namespace dx_localization
     Keyframe latest;
     const bool has_latest = key_frame_map_.getLatest(&latest);
 
-    std::lock_guard<std::mutex> lock(state_mutex_);
-    snapshot_.previous_state = previous;
-    snapshot_.current_state = state.status;
-    snapshot_.has_priori_map = map_enable_;
-    snapshot_.enable_sc = scan_context_enable_;
-    snapshot_.doubtful_count = state.conflict_streak;
-    if (has_latest)
+    snapshot_.write([&](LocalizationSnapshot& s)
     {
-      snapshot_.current_pose = matrixToPose(latest.optimized_pose);
-    }
-    if (state.trusted_pose)
-    {
-      snapshot_.recently_trusted_pose = matrixToPose(*state.trusted_pose);
-    }
+      s.previous_state = previous;
+      s.current_state = state.status;
+      s.has_priori_map = map_enable_;
+      s.enable_sc = scan_context_enable_;
+      s.doubtful_count = state.conflict_streak;
+      if (has_latest)
+      {
+        s.current_pose = matrixToPose(latest.optimized_pose);
+      }
+      if (state.trusted_pose)
+      {
+        s.recently_trusted_pose = matrixToPose(*state.trusted_pose);
+      }
+    });
   }
 
   void LocalizationManager::publishPose()
@@ -980,7 +754,7 @@ namespace dx_localization
       return;
     }
 
-    const auto body_pose = computeOutputPose();
+    const auto body_pose = currentOutputPose();
     if (!body_pose)
     {
       return;
@@ -1014,15 +788,15 @@ namespace dx_localization
     }
 
     const geometry_msgs::Pose map_to_odom_pose = matrixToPose(map_to_odom);
-    geometry_msgs::TransformStamped transform{};
-    transform.header.stamp = stamp;
-    transform.header.frame_id = map_frame_;
-    transform.child_frame_id = odom_frame;
-    transform.transform.translation.x = map_to_odom_pose.position.x;
-    transform.transform.translation.y = map_to_odom_pose.position.y;
-    transform.transform.translation.z = map_to_odom_pose.position.z;
-    transform.transform.rotation = map_to_odom_pose.orientation;
-    tf_broadcaster_.sendTransform(transform);
+    geometry_msgs::TransformStamped localization_result{};
+    localization_result.header.stamp = stamp;
+    localization_result.header.frame_id = map_frame_;
+    localization_result.child_frame_id = odom_frame;
+    localization_result.transform.translation.x = map_to_odom_pose.position.x;
+    localization_result.transform.translation.y = map_to_odom_pose.position.y;
+    localization_result.transform.translation.z = map_to_odom_pose.position.z;
+    localization_result.transform.rotation = map_to_odom_pose.orientation;
+    localization_result_pub_.publish(localization_result);
   }
 
   void LocalizationManager::publishOptimizedPose()
@@ -1044,16 +818,6 @@ namespace dx_localization
     message.header.frame_id = map_frame_;
     message.pose = matrixToPose(latest.optimized_pose);
     optimized_pose_pub_.publish(message);
-
-    geometry_msgs::TransformStamped transform{};
-    transform.header.stamp = stamp;
-    transform.header.frame_id = map_frame_;
-    transform.child_frame_id = "optimized_body";
-    transform.transform.translation.x = message.pose.position.x;
-    transform.transform.translation.y = message.pose.position.y;
-    transform.transform.translation.z = message.pose.position.z;
-    transform.transform.rotation = message.pose.orientation;
-    tf_broadcaster_.sendTransform(transform);
   }
 
   geometry_msgs::Pose LocalizationManager::matrixToPose(const Eigen::Matrix4d& matrix)

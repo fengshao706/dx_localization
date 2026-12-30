@@ -15,7 +15,7 @@
 #include "graph/regis_factor.hpp"
 #include "graph/graph_manager.hpp"
 #include "graph/scancontext_factor.hpp"
-#include "localization_manager.hpp"
+#include "../include/manager/localization_manager.hpp"
 #include "key_frame_map.hpp"
 
 namespace dx_localization

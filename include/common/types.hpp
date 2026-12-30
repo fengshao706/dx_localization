@@ -30,7 +30,6 @@ namespace dx_localization
   struct FrontendSessionSnapshot
   {
     std::uint64_t generation = 0;
-    bool relocalization_requested = false;
     bool relocalization_done = false;
     bool relocalization_success = false;
   };
@@ -41,6 +40,7 @@ namespace dx_localization
     int conflict_streak = 0;
     int recovery_attempts = 0;
     double next_recovery_time = 0.0;
+    bool relocalization_in_flight = false;
     std::optional<Eigen::Matrix4d> trusted_pose{};
 
     void resetTrackingCounters()

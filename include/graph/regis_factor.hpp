@@ -17,7 +17,6 @@
 #include <Eigen/Eigenvalues>
 #include <Eigen/Geometry>
 #include <pcl/common/transforms.h>
-#include <pcl/filters/crop_box.h>
 #include <pcl/point_types.h>
 #include <pcl_conversions/pcl_conversions.h>
 #include <sensor_msgs/PointCloud2.h>
@@ -70,7 +69,8 @@ namespace dx_localization
      *@return 按SC距离升序的候选数组
      * **/
     std::vector<ScanContextCandidate> searchCandidates(const pcl::PointCloud<pcl::PointXYZI>& cloud,
-                                                       const ros::Time& stamp = ros::Time(0)) const
+                                                       const ros::Time& stamp = ros::Time(0),const bool is_initialize = true,
+                                                       const std::optional<Eigen::Matrix4d>& trusted_pose = std::nullopt) const
     {
       std::vector<ScanContextCandidate> result;
       if (cloud.empty() || prior_map_frames_.empty())
@@ -105,51 +105,116 @@ namespace dx_localization
                    current_descriptor.minCoeff(), current_descriptor.maxCoeff(), current_descriptor.mean(),
                    (current_descriptor.array() != 0.0).count());
 
+      std::vector<std::size_t> all_indices(prior_map_frames_.size()); //所有先验帧的下标表示
+      for (std::size_t i = 0; i < all_indices.size(); ++i)
+      {
+        all_indices[i] = i;
+      }
+
+      const bool local_search = !is_initialize && trusted_pose.has_value();
+      std::vector<std::size_t> search_indices;
+      if (local_search)
+      {
+        const int local_k = std::max(1, config_server_.get<int>("scan_context/local_search_k", 10));
+        const Eigen::Vector3d anchor = trusted_pose->block<3, 1>(0, 3);
+        std::vector<std::pair<double, std::size_t>> ranked;
+        ranked.reserve(prior_map_frames_.size());
+        for (std::size_t i = 0; i < prior_map_frames_.size(); ++i)
+        {
+          const PriorMapFrame& frame = prior_map_frames_[i];
+          if (frame.descriptor.size() == 0 || frame.local_map.empty())
+          {
+            continue;
+          }
+          const Eigen::Vector3d diff = frame.pose.translation() - anchor;
+          ranked.emplace_back(diff.head<2>().squaredNorm(), i);
+        }
+        const std::size_t take = std::min(static_cast<std::size_t>(local_k), ranked.size());
+        if (take > 0)
+        {
+          std::partial_sort(ranked.begin(), ranked.begin() + static_cast<std::ptrdiff_t>(take), ranked.end());
+          search_indices.reserve(take);
+          for (std::size_t j = 0; j < take; ++j)
+          {
+            search_indices.push_back(ranked[j].second);
+          }
+        }
+        DX_LOG_INFO("relocalization",
+                    "local scan context search anchor=({:.3f},{:.3f}) k={} selected={}",
+                    anchor.x(), anchor.y(), local_k, search_indices.size());
+      }
+      else if (!is_initialize)
+      {
+        DX_LOG_WARN("relocalization", "local scan context search requested without trusted pose; fallback to global search");
+      }
+
       std::size_t evaluated = 0;
       std::size_t nonfinite = 0;
       std::size_t empty_prior = 0;
       double best_distance = std::numeric_limits<double>::infinity();
       int best_index = -1;
-      for (std::size_t i = 0; i < prior_map_frames_.size(); ++i)
+      const auto evaluate = [&](const std::vector<std::size_t>& indices)
       {
-        if (prior_map_frames_[i].descriptor.size() == 0)
+        result.clear();
+        evaluated = 0;
+        nonfinite = 0;
+        empty_prior = 0;
+        best_distance = std::numeric_limits<double>::infinity();
+        best_index = -1;
+        for (const std::size_t i : indices)
         {
-          ++empty_prior;
-          continue;
-        }
-        Eigen::MatrixXd prior_descriptor = prior_map_frames_[i].descriptor;
-        const std::pair<double, int> distance_yaw = sc_manager.distanceBtnScanContext(current_descriptor, prior_descriptor);
-        const double distance = distance_yaw.first;
-        DX_LOG_INFO("relocalization","sc distance is {:.4f}",distance);
-        ++evaluated;
-        if (!std::isfinite(distance))
-        {
-          ++nonfinite;
-          continue;
-        }
-        if (distance < best_distance)
-        {
-          best_distance = distance;
-          best_index = static_cast<int>(i);
-        }
-        if (distance > threshold)
-        {
-          continue;
+          if (i >= prior_map_frames_.size() || prior_map_frames_[i].descriptor.size() == 0)
+          {
+            ++empty_prior;
+            continue;
+          }
+          Eigen::MatrixXd prior_descriptor = prior_map_frames_[i].descriptor;
+          const std::pair<double, int> distance_yaw = sc_manager.distanceBtnScanContext(current_descriptor, prior_descriptor);
+          const double distance = distance_yaw.first;
+          ++evaluated;
+          if (!std::isfinite(distance))
+          {
+            ++nonfinite;
+            continue;
+          }
+          if (distance < best_distance)
+          {
+            best_distance = distance;
+            best_index = static_cast<int>(i);
+          }
+          if (distance > threshold)
+          {
+            continue;
+          }
+
+          ScanContextCandidate candidate;
+          candidate.index = static_cast<int>(i);
+          candidate.distance = distance;
+          candidate.yaw = yaw_sign * static_cast<double>(distance_yaw.second) * sc_manager.PC_UNIT_SECTORANGLE * M_PI / 180.0;
+          result.push_back(candidate);
         }
 
-        ScanContextCandidate candidate;
-        candidate.index = static_cast<int>(i);
-        candidate.distance = distance;
-        candidate.yaw = yaw_sign * static_cast<double>(distance_yaw.second) * sc_manager.PC_UNIT_SECTORANGLE * M_PI / 180.0;
-        result.push_back(candidate);
+        std::sort(result.begin(), result.end(), [](const ScanContextCandidate& a, const ScanContextCandidate& b) {
+          return a.distance < b.distance;
+        });
+        if (result.size() > static_cast<std::size_t>(top_k))
+        {
+          result.resize(static_cast<std::size_t>(top_k));
+        }
+      };
+
+      if (local_search && !search_indices.empty())
+      {
+        evaluate(search_indices);
+        if (result.empty())
+        {
+          DX_LOG_WARN("relocalization", "local scan context search found no candidates; fallback to global search");
+          evaluate(all_indices);
+        }
       }
-
-      std::sort(result.begin(), result.end(), [](const ScanContextCandidate& a, const ScanContextCandidate& b) {
-        return a.distance < b.distance;
-      });
-      if (result.size() > static_cast<std::size_t>(top_k))
+      else
       {
-        result.resize(static_cast<std::size_t>(top_k));
+        evaluate(all_indices);
       }
       DX_LOG_INFO("relocalization",
                    "scan context candidates={} best_distance={:.4f} best_index={} evaluated={} nonfinite={} empty_prior={} threshold={}",
@@ -245,28 +310,21 @@ namespace dx_localization
         return false;
       }
 
-      pcl::PointCloud<pcl::PointXYZI>::Ptr source = cropVehicleBody(merged, reference.timestamp, tf_buffer);
-      if (!source)
-      {
-        ROS_WARN("Cropbox filtering failed");
-        return false;
-      }
-
       Eigen::Matrix4d level2body = Eigen::Matrix4d::Identity();
       pcl::PointCloud<pcl::PointXYZI>::Ptr leveled_source =
-        alignRollPitchToWorld(*source, config_server_, tf_buffer_, reference.timestamp, true, &level2body);
+        alignRollPitchToWorld(*merged, config_server_, tf_buffer_, reference.timestamp, true, &level2body);
       if (!leveled_source)
       {
         DX_LOG_WARN("relocalization", "level TF at reference stamp {:.6f} unavailable; retry with latest TF",
                     reference.timestamp.toSec());
-        leveled_source = alignRollPitchToWorld(*source, config_server_, tf_buffer_, ros::Time(0), true, &level2body);
+        leveled_source = alignRollPitchToWorld(*merged, config_server_, tf_buffer_, ros::Time(0), true, &level2body);
       }
       if (!leveled_source)
       {
         DX_LOG_ERROR("relocalization", "failed to level source cloud for anchor registration");
         return false;
       }
-      source = leveled_source;
+      merged = leveled_source;
 
       {
         const Eigen::Matrix3d R_level = level2body.block<3, 3>(0, 0);
@@ -277,16 +335,16 @@ namespace dx_localization
                     roll * 180.0 / M_PI, pitch * 180.0 / M_PI, yaw * 180.0 / M_PI, reference.timestamp.toSec());
       }
 
-      if (source->size() <= static_cast<std::size_t>(num_neighbors))
+      if (merged->size() <= static_cast<std::size_t>(num_neighbors))
       {
-        ROS_WARN("Too few points after crop: %zu", source->size());
+        ROS_WARN("Too few points after crop: %zu", merged->size());
         return false;
       }
 
       std::pair<small_gicp::PointCloud::Ptr, std::shared_ptr<small_gicp::KdTree<small_gicp::PointCloud>>> source_preprocessed;
       try
       {
-        source_preprocessed = small_gicp::preprocess_points(toPointVector(*source), setting_.downsampling_resolution,
+        source_preprocessed = small_gicp::preprocess_points(toPointVector(*merged), setting_.downsampling_resolution,
                                                             num_neighbors, setting_.num_threads);
       }
       catch (const std::exception& ex)
@@ -344,7 +402,7 @@ namespace dx_localization
         if (regis_source_pub_ && regis_source_pub_.getNumSubscribers() > 0)
         {
           sensor_msgs::PointCloud2 message;
-          pcl::toROSMsg(*source, message);
+          pcl::toROSMsg(*merged, message);
           message.header.stamp = ros::Time::now();
           message.header.frame_id = config_server_.get<std::string>("ros/cloud_frame", "body");
           regis_source_pub_.publish(message);
@@ -761,80 +819,6 @@ namespace dx_localization
       isometry.linear() = rotation.toRotationMatrix();
       isometry.translation() = Eigen::Vector3d(pose.position.x, pose.position.y, pose.position.z);
       return isometry.matrix().allFinite();
-    }
-
-    static Eigen::Affine3f toAffine(const geometry_msgs::TransformStamped& transform)
-    {
-      const auto& translation = transform.transform.translation;
-      const auto& rotation = transform.transform.rotation;
-      Eigen::Quaternionf quaternion(rotation.w, rotation.x, rotation.y, rotation.z);
-      quaternion.normalize();
-
-      Eigen::Affine3f affine = Eigen::Affine3f::Identity();
-      affine.linear() = quaternion.toRotationMatrix();
-      affine.translation() = Eigen::Vector3f(translation.x, translation.y, translation.z);
-      return affine;
-    }
-
-    [[nodiscard]]pcl::PointCloud<pcl::PointXYZI>::Ptr cropVehicleBody(const pcl::PointCloud<pcl::PointXYZI>::Ptr& input,
-                                                         const ros::Time& stamp,
-                                                         const tf2_ros::Buffer& tf_buffer) const
-    {
-      if (!input || input->empty())
-      {
-        ROS_WARN("CropBox input cloud is empty");
-        return nullptr;
-      }
-      if (!config_server_.get<bool>("cropbox/enable", true))
-      {
-        return input;
-      }
-
-      const double min_x = config_server_.get<double>("cropbox/min_x", -0.6);
-      const double max_x = config_server_.get<double>("cropbox/max_x", 0.6);
-      const double min_y = config_server_.get<double>("cropbox/min_y", -0.6);
-      const double max_y = config_server_.get<double>("cropbox/max_y", 0.6);
-      const double min_z = config_server_.get<double>("cropbox/min_z", -0.3);
-      const double max_z = config_server_.get<double>("cropbox/max_z", 1.8);
-      if (min_x >= max_x || min_y >= max_y || min_z >= max_z)
-      {
-        ROS_WARN("Invalid cropbox bounds");
-        return nullptr;
-      }
-
-      std::string crop_frame = config_server_.get<std::string>("cropbox/frame", "");
-      if (crop_frame.empty())
-      {
-        crop_frame = config_server_.get<std::string>("ros/base_frame", "base_link");
-      }
-      const std::string cloud_frame = config_server_.get<std::string>("ros/cloud_frame", "body");
-      const double tf_timeout = config_server_.get<double>("gicp/tf_timeout", 0.1);
-
-      Eigen::Affine3f crop_transform = Eigen::Affine3f::Identity();
-      if (crop_frame != cloud_frame)
-      {
-        geometry_msgs::TransformStamped transform;
-        try
-        {
-          transform = tf_buffer.lookupTransform(crop_frame, cloud_frame, stamp, ros::Duration(tf_timeout));
-        }
-        catch (const tf2::TransformException& ex)
-        {
-          ROS_WARN("Failed to lookup transform %s -> %s: %s", crop_frame.c_str(), cloud_frame.c_str(), ex.what());
-          return nullptr;
-        }
-        crop_transform = toAffine(transform);
-      }
-
-      pcl::PointCloud<pcl::PointXYZI>::Ptr output(new pcl::PointCloud<pcl::PointXYZI>());
-      pcl::CropBox<pcl::PointXYZI> crop;
-      crop.setInputCloud(input);
-      crop.setMin(Eigen::Vector4f(static_cast<float>(min_x), static_cast<float>(min_y), static_cast<float>(min_z), 1.0f));
-      crop.setMax(Eigen::Vector4f(static_cast<float>(max_x), static_cast<float>(max_y), static_cast<float>(max_z), 1.0f));
-      crop.setTransform(crop_transform);
-      crop.setNegative(config_server_.get<bool>("cropbox/negative", true));
-      crop.filter(*output);
-      return output;
     }
 
     static std::vector<Eigen::Vector3f> toPointVector(const pcl::PointCloud<pcl::PointXYZI>& cloud)

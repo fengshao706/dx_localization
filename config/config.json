@@ -1,8 +1,7 @@
 {
   "ros": {
-    "odometry_topic": "/pointlio/odometry",
+    "odometry_topic": "/Odometry",
     "cloud_registered_topic": "/cloud_registered",
-    "cloud_registered_body_topic": "/cloud_registered_body",
     "uwb_position_topic": "/new_behavior_tree_across_hole/uwb_position",
     "globalmap_frame": "map",
     "odom_frame": "camera_init",
@@ -11,16 +10,17 @@
   },
   "map": {
     "enable": true,
-    "globalmap_origin": "/home/wjr/rm/jelly_ws/src/rm_sentry/localization/dx_localization/map/changdi_origin.pcd",
-    "globalmap_filtered": "/home/wjr/rm/jelly_ws/src/rm_sentry/localization/dx_localization/map/changdi_filtered.pcd"
+    "globalmap_origin": "/home/dynamicx/rm_ws/src/rm_sentry/localization/dx_localization/map/changdi_origin.pcd",
+    "globalmap_filtered": "/home/dynamicx/rm_ws/src/rm_sentry/localization/dx_localization/map/changdi_filtered.pcd"
   },
   "scan_context": {
     "enable": true,
-    "db_path": "/home/wjr/rm/jelly_ws/src/rm_sentry/localization/dx_localization/local_map/scancontext_db.bin",
+    "db_path": "/home/dynamicx/rm_ws/src/rm_sentry/localization/dx_localization/local_map/changdi/scancontext_db.bin",
     "search_radius": 2.0,
+    "local_search_k": 16,
     "tf_timeout": 0.1,
     "top_k": 9,
-    "dist_threshold": 0.08,
+    "dist_threshold": 0.1,
     "yaw_sign": -1,
     "prior_max_age": 0.5
   },
@@ -44,9 +44,9 @@
     "translation_eps": 0.001,
     "verbose": false,
     "num_neighbors": 15,
-    "min_inlier_ratio": 0.8,
+    "min_inlier_ratio": 0.7,
     "max_rmse": 0.4,
-    "scan2map_weight": 10.0,
+    "scan2map_weight": 2.0,
     "tf_timeout": 0.1,
     "min_eigenvalue": 1e-6,
     "max_condition": 1e8,
@@ -55,15 +55,15 @@
     "condition_tolerance": 0.1
   },
   "cropbox": {
-    "enable": false,
-    "frame": "body",
+    "enable": true,
+    "frame": "base_link",
     "negative": true,
-    "min_x": -0.6,
-    "max_x": 0.6,
-    "min_y": -0.6,
-    "max_y": 0.6,
-    "min_z": -0.3,
-    "max_z": 1.8
+    "min_x": -0.3,
+    "max_x": 0.3,
+    "min_y": -0.3,
+    "max_y": 0.3,
+    "min_z": -0.1,
+    "max_z": 0.5
   },
   "key_frame": {
     "min_adjacent_frame_time_interval": 0.1,
@@ -82,8 +82,8 @@
     "timer_hz": 10.0,
     "accept_translation": 0.5,
     "accept_rotation": 0.2,
-    "max_speed": 8.0,
-    "max_angular_speed": 25.0,
+    "max_speed": 5.0,
+    "max_angular_speed": 15.0,
     "frontend_timeout": 0.5,
     "conflicts_to_degraded": 5,
     "conflicts_to_suspect": 10,
@@ -96,7 +96,9 @@
     "odometry_topic": "/localization/odometry",
     "odom_frame": "camera_init",
     "use_odom_prediction": true,
-    "max_prediction_gap": 1.0
+    "max_prediction_gap": 1.0,
+    "localization_topic": "/shinji/result",
+    "slam_odometry_topic": "/slam/odometry"
   },
   "logging": {
     "enable": true,
@@ -111,7 +113,7 @@
     "file": {
       "enable": true,
       "unique_per_run": true,
-      "path": "/home/wjr/rm/jelly_ws/src/rm_sentry/localization/dx_localization/log/.log",
+      "path": "/home/dynamicx/rm_ws/src/rm_sentry/localization/dx_localization/log/.log",
       "level": "debug",
       "max_size_mb": 50,
       "max_files": 5

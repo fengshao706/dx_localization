@@ -5,9 +5,15 @@
 #ifndef DX_LOCALIZATION_TOOLS_H
 #define DX_LOCALIZATION_TOOLS_H
 
-#include <cmath>
-#include <string>
 #include <Eigen/Geometry>
+#include <algorithm>
+#include <cmath>
+#include <condition_variable>
+#include <cstddef>
+#include <deque>
+#include <mutex>
+#include <string>
+#include <utility>
 #include <geometry_msgs/Pose.h>
 #include <pcl/common/transforms.h>
 #include <pcl/point_cloud.h>
@@ -34,6 +40,91 @@ static bool samePose(const geometry_msgs::Pose& lhs, const geometry_msgs::Pose& 
 
 namespace dx_localization
 {
+  template <typename T_Snapshot>
+  class SnapshotManager
+  {
+  public:
+    template <typename Func>
+    auto read(Func&& func) const
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      return std::forward<Func>(func)(snapshot_);
+    }
+
+    template <typename Func>
+    auto write(Func&& func)
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      return std::forward<Func>(func)(snapshot_);
+    }
+
+  private:
+    mutable std::mutex mutex_;
+    T_Snapshot snapshot_;
+  };
+
+  template <typename T>
+  class BoundedQueue
+  {
+  public:
+    /**@brief 有界线程安全队列
+   * **/
+    explicit BoundedQueue(const std::size_t capacity) : capacity_(std::max<std::size_t>(1, capacity)) {}
+
+    bool push(T value)
+    {
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (stopped_)
+        {
+          return false;
+        }
+        if (queue_.size() >= capacity_)
+        {
+          queue_.pop_front();
+        }
+        queue_.push_back(std::move(value));
+      }
+      condition_.notify_one();
+      return true;
+    }
+
+    bool pop(T& value)
+    {
+      std::unique_lock<std::mutex> lock(mutex_);
+      condition_.wait(lock, [this]() { return stopped_ || !queue_.empty(); });
+      if (queue_.empty())
+      {
+        return false;
+      }
+      value = std::move(queue_.front());
+      queue_.pop_front();
+      return true;
+    }
+
+    void clear()
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      queue_.clear();
+    }
+
+    void stop()
+    {
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        stopped_ = true;
+      }
+      condition_.notify_all();
+    }
+
+  private:
+    std::size_t capacity_;
+    std::deque<T> queue_;
+    std::mutex mutex_;
+    std::condition_variable condition_; //条件变量，用于线程之间的等待和通知
+    bool stopped_ = false; //停止标志
+  };
+
   /**@brief 从world2body系中去除yaw旋转，构建level2body系
    * **/
   inline Eigen::Matrix4d level2BodyTransform(const Eigen::Matrix4d& world2body,

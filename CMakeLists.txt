@@ -24,6 +24,7 @@ find_package(catkin REQUIRED COMPONENTS
   tf2
   tf2_geometry_msgs
   tf2_ros
+  visualization_msgs
   nodelet
   pluginlib
 )
@@ -148,7 +149,8 @@ include_directories(
 ## Declare a C++ library
  add_library(${PROJECT_NAME} SHARED
    src/nodelet.cpp
-   src/localization_manager.cpp
+         src/manager/localization_manager.cpp
+         src/manager/frontend_manager.cpp
    thirdparty/Scancontext/Scancontext.cpp
  )
 

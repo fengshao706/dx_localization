@@ -26,7 +26,6 @@ namespace dx_localization
     {
       ODOMETRY,
       CLOUD_REGISTERED,
-      CLOUD_REGISTERED_BODY,
       UWB_POSITION
     };
 
@@ -41,7 +40,6 @@ namespace dx_localization
     {
       register_subscriber<nav_msgs::Odometry>(TopicId::ODOMETRY,config_server_.get<std::string>("ros/odometry_topic","/fastlio/odometry"));
       register_subscriber<sensor_msgs::PointCloud2>(TopicId::CLOUD_REGISTERED,config_server_.get<std::string>("ros/cloud_registered_topic","/cloud_registered"));
-      register_subscriber<sensor_msgs::PointCloud2>(TopicId::CLOUD_REGISTERED_BODY,config_server_.get<std::string>("ros/cloud_registered_body_topic","/cloud_registered_body"));
       register_subscriber<geometry_msgs::Point>(TopicId::UWB_POSITION,config_server_.get<std::string>("ros/uwb_position_topic","/new_behavior_tree_across_hole/uwb_position"));
       initSubscriber();
     }
