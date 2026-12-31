@@ -6,6 +6,7 @@
 
 #include <geometry_msgs/PoseStamped.h>
 #include <geometry_msgs/TransformStamped.h>
+#include <pcl/common/transforms.h>
 #include <pcl_conversions/pcl_conversions.h>
 
 #include <algorithm>
@@ -314,8 +315,33 @@ namespace dx_localization
           continue;
         }
       }
-      const auto source_cloud = current.cloud.load();
-      if (!source_cloud || source_cloud->empty())
+      pcl::PointCloud<pcl::PointXYZI>::Ptr source_cloud(new pcl::PointCloud<pcl::PointXYZI>());
+      const auto latest_frames = frames_.captureLatest();
+      if (latest_frames && !latest_frames->empty())
+      {
+        for (const FrontendFrame& frame : *latest_frames)
+        {
+          if (!frame.cloud_ptr || frame.cloud_ptr->empty())
+          {
+            continue;
+          }
+          const auto frame_odom = poseToMatrix(frame.odometry.pose.pose);
+          if (!frame_odom)
+          {
+            continue;
+          }
+          const Eigen::Matrix4d relative = current.odom_pose.inverse() * *frame_odom;
+          pcl::PointCloud<pcl::PointXYZI> transformed;
+          pcl::transformPointCloud(*frame.cloud_ptr, transformed, relative.cast<float>());
+          *source_cloud += transformed;
+        }
+      }
+      pcl::PointCloud<pcl::PointXYZI>::ConstPtr source_cloud_const = source_cloud;
+      if (source_cloud->empty())
+      {
+        source_cloud_const = current.cloud.load();
+      }
+      if (!source_cloud_const || source_cloud_const->empty())
       {
         continue;
       }
@@ -323,7 +349,7 @@ namespace dx_localization
       Eigen::Matrix4d measurement;
       Eigen::MatrixXd sqrt_information;
       RegistrationQuality quality;
-      if (!regis_factor_.regisLocal(source_cloud, current.optimized_pose,
+      if (!regis_factor_.regisLocal(source_cloud_const, current.optimized_pose,
                                     measurement, sqrt_information, quality))
       {
         std::lock_guard<std::mutex> backend_lock(backend_mutex_);

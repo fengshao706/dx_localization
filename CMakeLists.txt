@@ -30,6 +30,7 @@ find_package(catkin REQUIRED COMPONENTS
 )
 
 find_package(PCL REQUIRED)
+find_package(OpenCV REQUIRED)
 find_package(Eigen3 REQUIRED)
 find_package(GTSAM REQUIRED)
 find_package(nlohmann_json REQUIRED)
@@ -139,8 +140,10 @@ catkin_package(
 include_directories(
   include
   thirdparty
+  thirdparty/LidarIris
   ${catkin_INCLUDE_DIRS}
   ${PCL_INCLUDE_DIRS}
+  ${OpenCV_INCLUDE_DIRS}
   ${EIGEN3_INCLUDE_DIR}
   ${GTSAM_INCLUDE_DIR}
   ${SMALL_GICP_INCLUDE_DIR}
@@ -151,6 +154,8 @@ include_directories(
    src/nodelet.cpp
          src/manager/localization_manager.cpp
          src/manager/frontend_manager.cpp
+   thirdparty/LidarIris/LidarIris.cpp
+   thirdparty/LidarIris/fftm/fftm.cpp
    thirdparty/Scancontext/Scancontext.cpp
  )
 
@@ -178,6 +183,7 @@ include_directories(
  target_link_libraries(${PROJECT_NAME}
    ${catkin_LIBRARIES}
    ${PCL_LIBRARIES}
+   ${OpenCV_LIBS}
    nlohmann_json::nlohmann_json
    small_gicp::small_gicp
    gtsam

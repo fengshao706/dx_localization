@@ -65,7 +65,6 @@ namespace dx_localization
 
   private:
     static geometry_msgs::Pose matrixToPose(const Eigen::Matrix4d& matrix);
-    static std::optional<Eigen::Matrix4d> poseToMatrix(const geometry_msgs::Pose& pose);
 
     ros::NodeHandle& local_nh_;
     ConfigServer& config_server_;

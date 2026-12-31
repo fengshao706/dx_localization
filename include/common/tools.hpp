@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <deque>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <utility>
 #include <geometry_msgs/Pose.h>
@@ -40,6 +41,21 @@ static bool samePose(const geometry_msgs::Pose& lhs, const geometry_msgs::Pose& 
 
 namespace dx_localization
 {
+  [[nodiscard]] inline std::optional<Eigen::Matrix4d> poseToMatrix(const geometry_msgs::Pose& pose)
+  {
+    Eigen::Quaterniond rotation(pose.orientation.w, pose.orientation.x, pose.orientation.y, pose.orientation.z);
+    if (!rotation.coeffs().allFinite() || rotation.norm() <= 1.0e-12)
+    {
+      return std::nullopt;
+    }
+    rotation.normalize();
+
+    Eigen::Matrix4d matrix = Eigen::Matrix4d::Identity();
+    matrix.block<3, 3>(0, 0) = rotation.toRotationMatrix();
+    matrix.block<3, 1>(0, 3) = Eigen::Vector3d(pose.position.x, pose.position.y, pose.position.z);
+    return matrix.allFinite() ? std::optional<Eigen::Matrix4d>(matrix) : std::nullopt;
+  }
+
   template <typename T_Snapshot>
   class SnapshotManager
   {
